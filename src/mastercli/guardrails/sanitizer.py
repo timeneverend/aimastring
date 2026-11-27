@@ -137,6 +137,32 @@ def sanitize_recipe_text(raw_text: str, strict: bool = False) -> SanitizeResult:
         raise ValueError("Unsupported export sample rate")
     recipe.export.fade_in_ms = _clamp(recipe.export.fade_in_ms, 0, 10000, "export.fade_in_ms", warnings)
     recipe.export.fade_out_ms = _clamp(recipe.export.fade_out_ms, 0, 10000, "export.fade_out_ms", warnings)
+
+    if recipe.perceptual_optimization is not None:
+        po = recipe.perceptual_optimization
+        global_limits: dict[str, tuple[float, float]] = {
+            "eq.dynamic_db": (-6.0, 6.0),
+            "bus_comp.ratio": (1.0, 8.0),
+            "bus_comp.threshold_db": (-36.0, 0.0),
+            "saturation.drive_db": (0.0, 12.0),
+            "clipper.drive_db": (0.0, 6.0),
+            "limiter.gain_offset_db": (-12.0, 6.0),
+            "limiter.ceiling_dbtp": (-3.0, -0.1),
+        }
+        cleaned_bounds: dict[str, list[float]] = {}
+        for p_key, b_vals in po.parameter_bounds.items():
+            if p_key not in global_limits:
+                raise ValueError(f"Unsupported perceptual_optimization parameter_bounds key: {p_key}")
+            if len(b_vals) != 2:
+                raise ValueError(f"parameter_bounds[{p_key}] must be a [min, max] pair")
+            glo, ghi = global_limits[p_key]
+            lo_v = _clamp(float(b_vals[0]), glo, ghi, f"perceptual_optimization.parameter_bounds.{p_key}[0]", warnings)
+            hi_v = _clamp(float(b_vals[1]), glo, ghi, f"perceptual_optimization.parameter_bounds.{p_key}[1]", warnings)
+            if lo_v > hi_v:
+                raise ValueError(f"parameter_bounds[{p_key}] min ({lo_v}) > max ({hi_v})")
+            cleaned_bounds[p_key] = [lo_v, hi_v]
+        po.parameter_bounds = cleaned_bounds
+
     if strict and warnings:
         raise ValueError("Strict mode rejected recipe due to guardrail warnings:\n- " + "\n- ".join(warnings))
 

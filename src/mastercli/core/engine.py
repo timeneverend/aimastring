@@ -66,12 +66,15 @@ def run_mastering_chain(
             target_lufs=target_lufs,
         )
 
-    # Save effective recipe + QC sidecars in the output folder
+    # Save effective recipe, QC report, and Mastering Quality Passport sidecars in the output folder
     qc_path = out_path.with_suffix(".qc.json")
     qc_path.write_text(json.dumps(dump_model(qc), indent=2), encoding="utf-8")
     recipe_copy = out_path.with_suffix(".recipe.json")
     eff_recipe = qc.effective_recipe if qc.effective_recipe is not None else dump_model(recipe)
     recipe_copy.write_text(json.dumps(eff_recipe, indent=2), encoding="utf-8")
+    if qc.quality_passport is not None:
+        passport_path = out_path.with_suffix(".passport.json")
+        passport_path.write_text(json.dumps(dump_model(qc.quality_passport), indent=2), encoding="utf-8")
 
     if progress_cb:
         progress_cb("done", 100, f"Finished ({qc.status})")

@@ -11,7 +11,7 @@ class SourceFingerprint(StrictModel):
     channels: int
     num_samples: int
     duration_sec: float
-    analyzer_version: str = "intelligence.v2"
+    analyzer_version: str = "intelligence.v3"
 
 
 class LoudnessDistribution(StrictModel):
@@ -96,6 +96,118 @@ class SpectralIntelligence(StrictModel):
     resonances: list[ResonanceIndicator] = Field(default_factory=list)
 
 
+class AuditoryBandValue(StrictModel):
+    band_index: int
+    center_hz: float
+    cam_erb: float
+    bark_z: float
+    erb_bandwidth_hz: float
+    available: bool = True
+    physical_dbfs: Optional[float] = None
+    physical_rel_db: Optional[float] = None
+    ear_sensitivity_weight_db: float = 0.0
+    perceptual_weighted_rel_db: Optional[float] = None
+    excitation_rel_db: Optional[float] = None
+    simultaneous_mask_rel_db: Optional[float] = None
+    audible_margin_db: Optional[float] = None
+
+
+class PsychoacousticAnalysis(StrictModel):
+    model_version: str = "psychoacoustic_erb_bark.v1"
+    calibrated_spl_available: bool = False
+    is_silent: bool = False
+    erb_bands: list[AuditoryBandValue] = Field(default_factory=list)
+    bark_region_rel_db: dict[str, float] = Field(default_factory=dict)
+    perceptual_centroid_hz: float = 0.0
+    perceptual_centroid_cam: float = 0.0
+    perceptual_warmth_to_glare_db: float = 0.0
+    perceptual_spectral_contrast_db: float = 0.0
+    temporal_excitation_variation_db: float = 0.0
+    dominant_perceptual_bands_hz: list[float] = Field(default_factory=list)
+    loudness_dependent_interpretation: list[str] = Field(default_factory=list)
+    methodology_and_limitations: list[str] = Field(default_factory=list)
+
+
+class MaskingFinding(StrictModel):
+    finding_id: str
+    masker_range_hz: list[float]
+    masked_range_hz: list[float]
+    time_ranges_sec: list[list[float]] = Field(default_factory=list)
+    section_ids: list[str] = Field(default_factory=list)
+    relative_energy_measurements: dict[str, float] = Field(default_factory=dict)
+    estimated_masking_margin_db: float
+    temporal_overlap_ratio: float = 0.0
+    estimated_relationship: str
+    arrangement_vs_masking_note: str
+    confidence: float
+    limitations: list[str] = Field(default_factory=list)
+    suggested_processors: list[str] = Field(default_factory=list)
+    adverse_processing_risks: list[str] = Field(default_factory=list)
+
+
+class MaskingAnalysis(StrictModel):
+    perceptual_clarity_index_db: float = 0.0
+    low_to_lowmid_spread_db: float = 0.0
+    midrange_crowding_db: float = 0.0
+    upper_mid_to_air_shadow_db: float = 0.0
+    findings: list[MaskingFinding] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+
+
+class PerceptualDynamicsIndicator(StrictModel):
+    indicator_id: Literal[
+        "loss_of_punch",
+        "excessive_flattening",
+        "reduced_musical_contrast",
+        "over_compression",
+        "pumping_risk",
+        "transient_smearing",
+    ]
+    severity: Literal["info", "advisory", "moderate", "high"]
+    confidence: float
+    supporting_measurements: dict[str, float] = Field(default_factory=dict)
+    interpretation: str
+    limitations: str = "Objective envelope evidence; evaluate alongside genre aesthetic and musical intent."
+
+
+class PerceptualDynamicsAnalysis(StrictModel):
+    loudness_invariant_punch_db: float = 0.0
+    fast_transient_crest_2ms_db: float = 0.0
+    short_transient_crest_5ms_db: float = 0.0
+    attack_to_sustain_db: float = 0.0
+    band_transient_to_sustain_db: dict[str, float] = Field(default_factory=dict)
+    micro_contrast_50ms_db: float = 0.0
+    meso_contrast_400ms_db: float = 0.0
+    macro_contrast_3s_lu: float = 0.0
+    dynamic_consistency_ratio: float = 1.0
+    flat_top_peak_ratio: float = 0.0
+    low_freq_pumping_modulation_db: float = 0.0
+    crest_percentiles_db: dict[str, float] = Field(default_factory=dict)
+    section_dynamic_arc_lu: float = 0.0
+    indicators: list[PerceptualDynamicsIndicator] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+
+
+class FatigueRiskIndicator(StrictModel):
+    factor_id: str
+    mechanism: str
+    severity: Literal["low", "advisory", "elevated"]
+    confidence: float
+    contributing_measurements: dict[str, float] = Field(default_factory=dict)
+    context_note: str
+    limitations: str
+
+
+class ListeningFatigueAnalysis(StrictModel):
+    experimental: bool = True
+    genre_context: str = "general"
+    reference_provided: bool = False
+    indicators: list[FatigueRiskIndicator] = Field(default_factory=list)
+    elevated_factor_count: int = 0
+    advisory_factor_count: int = 0
+    limitations: list[str] = Field(default_factory=list)
+
+
 class MusicalSectionProfile(StrictModel):
     section_id: str
     start_sec: float
@@ -130,7 +242,7 @@ class MusicalSectionProfile(StrictModel):
 
 class MasteringDiagnostic(StrictModel):
     finding_id: str
-    domain: Literal["low_end", "midrange", "high_frequency", "dynamics", "stereo"]
+    domain: Literal["low_end", "midrange", "high_frequency", "dynamics", "stereo", "masking", "fatigue_experimental"]
     description: str
     severity: Literal["info", "advisory", "moderate", "high"]
     confidence: float
@@ -180,6 +292,9 @@ class MasteringFeasibility(StrictModel):
 class ReferenceIntelligence(StrictModel):
     broad_8band_delta_db: dict[str, float] = Field(default_factory=dict)
     third_octave_31_delta_db: dict[str, Optional[float]] = Field(default_factory=dict)
+    erb_auditory_delta_db: dict[str, Optional[float]] = Field(default_factory=dict)
+    perceptual_masking_delta: dict[str, float] = Field(default_factory=dict)
+    perceptual_dynamics_delta: dict[str, float] = Field(default_factory=dict)
     dynamics_delta: dict[str, float] = Field(default_factory=dict)
     transient_delta: dict[str, float] = Field(default_factory=dict)
     stereo_delta: dict[str, float] = Field(default_factory=dict)
@@ -187,6 +302,7 @@ class ReferenceIntelligence(StrictModel):
     loudness_distribution_delta: dict[str, float] = Field(default_factory=dict)
     high_energy_region_comparison: Optional[dict[str, Any]] = None
     low_energy_region_comparison: Optional[dict[str, Any]] = None
+    measurable_vs_artistic_guidance: list[str] = Field(default_factory=list)
     structural_similarity_confidence: float = 0.5
     confidence: float = 0.7
     cautions: list[str] = Field(default_factory=list)
@@ -231,4 +347,3 @@ class SectionQcSummary(StrictModel):
     sections: list[SectionQcComparison] = Field(default_factory=list)
     flagged_issues: list[str] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
-

@@ -38,6 +38,8 @@ class ExportVerification:
     bit_depth: int
     hard_clipped_samples: int
     all_finite: bool
+    verified_audio: np.ndarray | None = None
+    verified_loudness: dict[str, float] | None = None
 
 
 def _apply_fades(audio: np.ndarray, sr: int, fade_in_ms: float, fade_out_ms: float) -> np.ndarray:
@@ -99,6 +101,7 @@ def export_audio_with_report(
     settings: ExportSettings,
     *,
     ceiling_dbtp: float | None = None,
+    known_post_dsp_tp_lin: float | None = None,
 ) -> tuple[Path, ExportVerification]:
     """Apply SRC, fades, optional 16-bit TPDF dither, atomic write, and 3-stage True-Peak verification."""
     p = Path(out_path)
@@ -110,32 +113,37 @@ def export_audio_with_report(
     p.parent.mkdir(parents=True, exist_ok=True)
 
     # 1. Verify True Peak right after DSP processing
-    post_dsp_tp_lin = true_peak_linear(audio, 4)
+    post_dsp_tp_lin = float(known_post_dsp_tp_lin) if known_post_dsp_tp_lin is not None else true_peak_linear(audio, 4)
     post_dsp_tp_dbtp = round(float(_lin_to_db(post_dsp_tp_lin)), 2)
 
-    # 2. Resample and verify True Peak right after SRC
-    resampled = _resample(audio, src_sr, settings.sample_rate_hz)
-    if not np.isfinite(resampled).all():
-        raise ValueError("Non-finite audio after sample-rate conversion")
-    post_src_tp_lin = true_peak_linear(resampled, 4)
-    post_src_tp_dbtp = round(float(_lin_to_db(post_src_tp_lin)), 2)
+    # 2. Resample and verify True Peak right after SRC (reuse post_dsp True Peak when sample rate is unchanged)
+    if src_sr == settings.sample_rate_hz:
+        resampled = audio
+        post_src_tp_lin = post_dsp_tp_lin
+        post_src_tp_dbtp = post_dsp_tp_dbtp
+    else:
+        resampled = _resample(audio, src_sr, settings.sample_rate_hz)
+        if not np.isfinite(resampled).all():
+            raise ValueError("Non-finite audio after sample-rate conversion")
+        post_src_tp_lin = true_peak_linear(resampled, 4)
+        post_src_tp_dbtp = round(float(_lin_to_db(post_src_tp_lin)), 2)
 
     faded = _apply_fades(resampled, settings.sample_rate_hz, settings.fade_in_ms, settings.fade_out_ms)
     if not np.isfinite(faded).all():
         raise ValueError("Non-finite export audio")
 
     export_trim_db = 0.0
-    processed = faded.copy()
+    processed = faded
 
     if ceiling_dbtp is not None:
         ceiling_lin = float(10.0 ** (ceiling_dbtp / 20.0))
-        # Account for 16-bit quantization/dither margin so quantized file stays under ceiling
         quant_margin = (3.0 / 32768.0) if settings.bit_depth == 16 else (4.0 / 8388608.0)
         safe_ceiling_lin = max(1e-6, ceiling_lin * 0.9985 - quant_margin)
-        peak_before = true_peak_linear(processed, 4)
+        # Fades only attenuate endpoints, so if post_src_tp_lin is already <= safe_ceiling_lin no rescan is needed
+        peak_before = post_src_tp_lin if post_src_tp_lin <= safe_ceiling_lin else true_peak_linear(processed, 4)
         if peak_before > safe_ceiling_lin:
             scale = safe_ceiling_lin / peak_before
-            processed *= scale
+            processed = processed * scale
             export_trim_db += float(_lin_to_db(scale))
     elif float(np.max(np.abs(processed))) > 1.0:
         raise ValueError("Export would clip; attenuate first")
@@ -166,8 +174,10 @@ def export_audio_with_report(
 
         _write_audio_file(tmp_file, processed, settings)
         verified_loaded = load_audio(tmp_file)
-        verified_metrics = measure_lufs_and_true_peak(verified_loaded.data, verified_loaded.sample_rate)
-        exported_tp_lin = true_peak_linear(verified_loaded.data, 4)
+        from mastercli.metering.precision import measure_loudness_detailed
+        det_metrics = measure_loudness_detailed(verified_loaded.data, verified_loaded.sample_rate)
+        verified_metrics = {k: round(float(v), 2) for k, v in det_metrics.items()}
+        exported_tp_lin = float(10.0 ** (det_metrics["true_peak_dbtp"] / 20.0)) if det_metrics["true_peak_dbtp"] > -119.0 else 0.0
 
         # If quantized PCM reconstruction still nudged above ceiling, apply exact micro-trim once
         if ceiling_dbtp is not None:
@@ -201,6 +211,8 @@ def export_audio_with_report(
         bit_depth=settings.bit_depth,
         hard_clipped_samples=hard_clipped,
         all_finite=bool(np.isfinite(verified_loaded.data).all()),
+        verified_audio=verified_loaded.data,
+        verified_loudness=dict(verified_metrics),
     )
     return p, report
 

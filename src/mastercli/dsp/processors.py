@@ -3,7 +3,6 @@ from __future__ import annotations
 import numpy as np
 from scipy.signal import butter, lfilter, resample_poly, sosfilt, sosfiltfilt
 
-from mastercli.metering.analyzer import measure_lufs_and_true_peak
 from mastercli.schemas.recipe import (
     BusCompParams,
     EqBand,

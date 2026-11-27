@@ -77,10 +77,15 @@ def compute_loudness_distribution(
     audio: np.ndarray,
     sr: int,
     loud_metrics: dict[str, float],
+    *,
+    precomputed_kw_power: np.ndarray | None = None,
 ) -> LoudnessDistribution:
     """Compute gated loudness percentiles, PLR, PSR, and short-window crest distribution."""
-    kw = k_weight(audio, sr)
-    power = np.sum(kw * kw, axis=1)
+    if precomputed_kw_power is not None:
+        power = precomputed_kw_power
+    else:
+        kw = k_weight(audio, sr)
+        power = np.sum(kw * kw, axis=1)
 
     mom_e = window_energy(power, sr, 0.4, 0.1)
     mom_lufs = energy_lufs(mom_e)
@@ -201,6 +206,13 @@ def compute_transient_analysis(
             high_band_crest_db=bc.get("high_3k_20k", 0.0),
         )
 
+    # Bound work buffer on very long tracks (> 60 s) using 10 deterministic 6 s slices across the track
+    max_t_samples = int(60 * sr)
+    if len(arr) > max_t_samples:
+        c_len = int(6 * sr)
+        t_starts = np.linspace(0, len(arr) - c_len, 10, dtype=int)
+        arr = np.concatenate([arr[s : s + c_len] for s in t_starts], axis=0)
+
     sub_n = max(1, round(0.005 * sr))
     n_blocks = len(arr) // sub_n
     if n_blocks < 4:
@@ -309,45 +321,36 @@ def compute_spectral_intelligence(
     weights_hi = _single_sided_power_weights(target_hi, win_hi_sq)
     freqs_hi = np.fft.rfftfreq(target_hi, d=1.0 / sr)
 
-    if n_samples <= target_hi:
-        starts_hi = np.array([0], dtype=int)
-    else:
-        raw_step = max(1, target_hi // 2)
-        n_possible = (n_samples - target_hi) // raw_step + 1
-        if n_possible > 160:
-            starts_hi = np.linspace(0, n_samples - target_hi, 160, dtype=int)
-        else:
-            starts_hi = np.arange(0, n_samples - target_hi + 1, raw_step, dtype=int)
-
-    p_L = np.zeros(len(freqs_hi), dtype=np.float64)
-    p_R = np.zeros(len(freqs_hi), dtype=np.float64)
-    p_M = np.zeros(len(freqs_hi), dtype=np.float64)
-    p_S = np.zeros(len(freqs_hi), dtype=np.float64)
-    cross_LR = np.zeros(len(freqs_hi), dtype=np.float64)
-
-    for st in starts_hi:
-        seg_l = L[st : st + target_hi]
-        seg_r = R[st : st + target_hi]
-        if len(seg_l) < target_hi:
-            # Adjust effective window energy to actual unpadded samples so short clips aren't biased low
-            seg_l = np.pad(seg_l, (0, target_hi - len(seg_l)))
-            seg_r = np.pad(seg_r, (0, target_hi - len(seg_r)))
+    if n_samples < target_hi:
+        seg_l = np.pad(L, (0, target_hi - len(L)))
+        seg_r = np.pad(R, (0, target_hi - len(R)))
         xl = np.fft.rfft(seg_l * win_hi)
         xr = np.fft.rfft(seg_r * win_hi)
         xm = 0.5 * (xl + xr)
         xs = 0.5 * (xl - xr)
-        p_L += (np.abs(xl) ** 2) * weights_hi
-        p_R += (np.abs(xr) ** 2) * weights_hi
-        p_M += (np.abs(xm) ** 2) * weights_hi
-        p_S += (np.abs(xs) ** 2) * weights_hi
-        cross_LR += np.real(xl * np.conj(xr)) * weights_hi
-
-    n_hi = max(1, len(starts_hi))
-    p_L /= n_hi
-    p_R /= n_hi
-    p_M /= n_hi
-    p_S /= n_hi
-    cross_LR /= n_hi
+        p_L = (np.abs(xl) ** 2) * weights_hi
+        p_R = (np.abs(xr) ** 2) * weights_hi
+        p_M = (np.abs(xm) ** 2) * weights_hi
+        p_S = (np.abs(xs) ** 2) * weights_hi
+        cross_LR = np.real(xl * np.conj(xr)) * weights_hi
+    else:
+        raw_step = max(1, target_hi // 2)
+        n_possible = (n_samples - target_hi) // raw_step + 1
+        starts_hi = (
+            np.linspace(0, n_samples - target_hi, 128, dtype=int)
+            if n_possible > 128
+            else np.arange(0, n_samples - target_hi + 1, raw_step, dtype=int)
+        )
+        idx_hi = starts_hi[:, None] + np.arange(target_hi, dtype=int)[None, :]
+        xl = np.fft.rfft(L[idx_hi] * win_hi[None, :], axis=1)
+        xr = np.fft.rfft(R[idx_hi] * win_hi[None, :], axis=1)
+        xm = 0.5 * (xl + xr)
+        xs = 0.5 * (xl - xr)
+        p_L = np.mean(np.abs(xl) ** 2, axis=0) * weights_hi
+        p_R = np.mean(np.abs(xr) ** 2, axis=0) * weights_hi
+        p_M = np.mean(np.abs(xm) ** 2, axis=0) * weights_hi
+        p_S = np.mean(np.abs(xs) ** 2, axis=0) * weights_hi
+        cross_LR = np.mean(np.real(xl * np.conj(xr)), axis=0) * weights_hi
     p_stereo = 0.5 * (p_L + p_R)
 
     # 2. ISO 31-Band 1/3-Octave Spectrum (distinguishing unavailable vs low-energy bands)
@@ -509,24 +512,23 @@ def compute_spectral_intelligence(
     weights_f = _single_sided_power_weights(n_frame, win_f_sq)
     freqs_f = np.fft.rfftfreq(n_frame, d=1.0 / sr)
 
-    if n_samples <= n_frame:
-        starts_f = np.array([0], dtype=int)
+    mono_sig = 0.5 * (L + R)
+    if n_samples < n_frame:
+        seg = np.pad(mono_sig, (0, n_frame - len(mono_sig)))
+        xf = np.fft.rfft(seg * win_f)
+        frame_pow = ((np.abs(xf) ** 2) * weights_f)[None, :]
+        n_frames = 1
     else:
         n_poss_f = (n_samples - n_frame) // hop_frame + 1
-        if n_poss_f > 600:
-            starts_f = np.linspace(0, n_samples - n_frame, 600, dtype=int)
-        else:
-            starts_f = np.arange(0, n_samples - n_frame + 1, hop_frame, dtype=int)
-
-    mono_sig = 0.5 * (L + R)
-    n_frames = len(starts_f)
-    frame_pow = np.zeros((n_frames, len(freqs_f)), dtype=np.float64)
-    for idx_f, st in enumerate(starts_f):
-        seg = mono_sig[st : st + n_frame]
-        if len(seg) < n_frame:
-            seg = np.pad(seg, (0, n_frame - len(seg)))
-        xf = np.fft.rfft(seg * win_f)
-        frame_pow[idx_f] = (np.abs(xf) ** 2) * weights_f
+        starts_f = (
+            np.linspace(0, n_samples - n_frame, 400, dtype=int)
+            if n_poss_f > 400
+            else np.arange(0, n_samples - n_frame + 1, hop_frame, dtype=int)
+        )
+        n_frames = len(starts_f)
+        idx_f_mat = starts_f[:, None] + np.arange(n_frame, dtype=int)[None, :]
+        xf_mat = np.fft.rfft(mono_sig[idx_f_mat] * win_f[None, :], axis=1)
+        frame_pow = (np.abs(xf_mat) ** 2) * weights_f[None, :]
 
     frame_tot_e = np.sum(frame_pow, axis=1)
     max_fe = float(np.max(frame_tot_e)) if len(frame_tot_e) else 0.0

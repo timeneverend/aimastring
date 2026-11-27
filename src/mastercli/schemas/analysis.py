@@ -4,11 +4,15 @@ from typing import Literal, Optional
 from pydantic import Field
 from mastercli.schemas.compat import StrictModel
 from mastercli.schemas.intelligence import (
+    ListeningFatigueAnalysis,
     LoudnessDistribution,
+    MaskingAnalysis,
     MasteringDiagnostic,
     MasteringFeasibility,
     MusicalSectionProfile,
+    PerceptualDynamicsAnalysis,
     ProcessorGuidanceItem,
+    PsychoacousticAnalysis,
     ReferenceIntelligence,
     SourceFingerprint,
     SpectralIntelligence,
@@ -80,6 +84,10 @@ class AnalysisReport(StrictModel):
     loudness_distribution: Optional[LoudnessDistribution] = None
     transients: Optional[TransientAnalysis] = None
     spectral_intelligence: Optional[SpectralIntelligence] = None
+    psychoacoustics: Optional[PsychoacousticAnalysis] = None
+    masking_intelligence: Optional[MaskingAnalysis] = None
+    perceptual_dynamics: Optional[PerceptualDynamicsAnalysis] = None
+    listening_fatigue: Optional[ListeningFatigueAnalysis] = None
     musical_sections: list[MusicalSectionProfile] = Field(default_factory=list)
     mastering_diagnostics: list[MasteringDiagnostic] = Field(default_factory=list)
     processor_guidance: list[ProcessorGuidanceItem] = Field(default_factory=list)

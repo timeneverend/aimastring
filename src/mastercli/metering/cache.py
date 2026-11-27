@@ -10,7 +10,7 @@ import numpy as np
 
 from mastercli.schemas.intelligence import SourceFingerprint
 
-ANALYZER_VERSION = "intelligence.v2"
+ANALYZER_VERSION = "intelligence.v3"
 
 
 def compute_source_fingerprint(

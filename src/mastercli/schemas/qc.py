@@ -65,6 +65,49 @@ class OptimizationSummary(StrictModel):
     applied_corrections: list[AppliedCorrection] = Field(default_factory=list)
     correction_reasons: list[str] = Field(default_factory=list)
     unresolved_issues: list[str] = Field(default_factory=list)
+    perceptual_optimization: Optional["PerceptualOptimizationSummary"] = None
+
+
+class PerceptualCandidateRecord(StrictModel):
+    candidate_id: str
+    description: str
+    parameter_overrides: dict[str, float] = Field(default_factory=dict)
+    accepted_hard_constraints: bool = True
+    rejection_reasons: list[str] = Field(default_factory=list)
+    is_pareto_optimal: bool = False
+    objectives: dict[str, float] = Field(default_factory=dict)
+    actual_lufs: float = -120.0
+    exported_true_peak_dbtp: float = -120.0
+    limiter_max_gr_db: float = 0.0
+
+
+class PerceptualOptimizationSummary(StrictModel):
+    enabled: bool = False
+    authorized_parameters: list[str] = Field(default_factory=list)
+    candidates_evaluated: int = 0
+    pareto_frontier_ids: list[str] = Field(default_factory=list)
+    selected_candidate_id: str = "baseline"
+    improved_over_baseline: bool = False
+    selection_rationale: str = ""
+    candidates: list[PerceptualCandidateRecord] = Field(default_factory=list)
+
+
+class MasteringPassport(StrictModel):
+    passport_version: Literal["passport.v1"] = "passport.v1"
+    source_fingerprint: dict[str, Any] = Field(default_factory=dict)
+    output_fingerprint: dict[str, Any] = Field(default_factory=dict)
+    requested_recipe: dict[str, Any] = Field(default_factory=dict)
+    effective_recipe: dict[str, Any] = Field(default_factory=dict)
+    engine_versions: dict[str, Any] = Field(default_factory=dict)
+    processing_engines: list["StageEngineInfo"] = Field(default_factory=list)
+    optimization_history: dict[str, Any] = Field(default_factory=dict)
+    physical_measurements: dict[str, Any] = Field(default_factory=dict)
+    perceptual_diagnostics: dict[str, Any] = Field(default_factory=dict)
+    section_comparisons: dict[str, Any] = Field(default_factory=dict)
+    codec_verification: dict[str, Any] = Field(default_factory=dict)
+    delivery_format: dict[str, Any] = Field(default_factory=dict)
+    unresolved_issues: list[str] = Field(default_factory=list)
+    measurement_limitations: list[str] = Field(default_factory=list)
 
 
 class TechnicalIndicator(StrictModel):
@@ -187,3 +230,8 @@ class QcReport(StrictModel):
     processing_engines: list[StageEngineInfo] = Field(default_factory=list)
     section_qc: Optional[SectionQcSummary] = None
     unresolved_issues: list[str] = Field(default_factory=list)
+    quality_passport: Optional[MasteringPassport] = None
+
+
+OptimizationSummary.model_rebuild()
+MasteringPassport.model_rebuild()

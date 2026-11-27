@@ -20,6 +20,12 @@ from mastercli.metering.diagnostics import (
     estimate_mastering_feasibility,
 )
 from mastercli.metering.precision import k_weight as _k_weight, measure_lufs_and_true_peak
+from mastercli.metering.psychoacoustic import (
+    compute_auditory_masking_intelligence,
+    compute_listening_fatigue_indicators,
+    compute_perceptual_dynamics_intelligence,
+    compute_psychoacoustic_analysis,
+)
 from mastercli.metering.sections import detect_musical_sections
 from mastercli.metering.spectral import (
     compute_band_crest_factors,
@@ -47,19 +53,30 @@ def _stereo_metrics(audio: np.ndarray, sr: int) -> StereoMetrics:
     nr = float(np.linalg.norm(R))
     corr_avg = float(np.dot(L, R) / (nl * nr + eps)) if (nl > 1e-9 and nr > 1e-9) else 1.0
 
-    # Min correlation across 500ms windows
+    # Min correlation across 500ms windows (vectorized)
     win = max(1, int(0.5 * sr))
-    corrs = []
-    for i in range(0, max(1, len(L) - win + 1), win):
-        l_s, r_s = L[i : i + win], R[i : i + win]
-        nls = float(np.linalg.norm(l_s))
-        nrs = float(np.linalg.norm(r_s))
-        if nls > 1e-8 and nrs > 1e-8:
-            corrs.append(float(np.dot(l_s, r_s) / (nls * nrs + eps)))
-    corr_min = min(corrs) if corrs else corr_avg
+    n_w = len(L) // win
+    if n_w >= 1:
+        lw = L[: n_w * win].reshape(n_w, win)
+        rw = R[: n_w * win].reshape(n_w, win)
+        nls = np.linalg.norm(lw, axis=1)
+        nrs = np.linalg.norm(rw, axis=1)
+        valid_c = (nls > 1e-8) & (nrs > 1e-8)
+        if np.any(valid_c):
+            dots = np.sum(lw[valid_c] * rw[valid_c], axis=1)
+            corr_min = float(np.min(dots / (nls[valid_c] * nrs[valid_c] + eps)))
+        else:
+            corr_min = corr_avg
+    else:
+        corr_min = corr_avg
 
     sos_lp = butter(4, min(180.0, 0.45 * sr) / (0.5 * sr), btype="lowpass", output="sos")
-    low = sosfilt(sos_lp, audio, axis=0)
+    low_src = audio
+    if len(audio) > 60 * sr:
+        c_len = 6 * sr
+        l_starts = np.linspace(0, len(audio) - c_len, 10, dtype=int)
+        low_src = np.concatenate([audio[s : s + c_len] for s in l_starts], axis=0)
+    low = sosfilt(sos_lp, low_src, axis=0)
     nll = float(np.linalg.norm(low[:, 0]))
     nlr = float(np.linalg.norm(low[:, 1]))
     low_corr = float(np.dot(low[:, 0], low[:, 1]) / (nll * nlr + eps)) if (nll > 1e-9 and nlr > 1e-9) else 1.0
@@ -90,16 +107,19 @@ def _spectrum_and_diagnostics(audio: np.ndarray, sr: int) -> tuple[SpectrumBands
     n_fft = 16384
     step = n_fft // 2
     window = np.hanning(n_fft)
-    psd = np.zeros(n_fft // 2 + 1, dtype=np.float64)
-    count = 0
-    for start in range(0, max(1, len(mono) - n_fft + 1), step):
-        seg = mono[start : start + n_fft]
-        if len(seg) < n_fft:
-            seg = np.pad(seg, (0, n_fft - len(seg)))
-        mag = np.abs(np.fft.rfft(seg * window)) ** 2
-        psd += mag
-        count += 1
-    psd /= max(1, count)
+    if len(mono) < n_fft:
+        seg = np.pad(mono, (0, n_fft - len(mono)))
+        psd = np.abs(np.fft.rfft(seg * window)) ** 2
+    else:
+        n_poss = (len(mono) - n_fft) // step + 1
+        starts = (
+            np.linspace(0, len(mono) - n_fft, 256, dtype=int)
+            if n_poss > 256
+            else np.arange(0, len(mono) - n_fft + 1, step, dtype=int)
+        )
+        idx_mat = starts[:, None] + np.arange(n_fft, dtype=int)[None, :]
+        segs = mono[idx_mat] * window[None, :]
+        psd = np.mean(np.abs(np.fft.rfft(segs, axis=1)) ** 2, axis=0)
     freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
     db_spec = 10.0 * np.log10(psd + 1e-18)
 
@@ -178,11 +198,15 @@ def analyze_audio(
     loaded: LoadedAudio = load_audio(p)
     audio = loaded.data
     sr = loaded.sample_rate
+    duration_sec = round(loaded.data.shape[0] / loaded.sample_rate, 2)
 
     fingerprint = compute_source_fingerprint(p, audio, sr, loaded.channels)
-    loud_dict = measure_lufs_and_true_peak(audio, sr)
+    kw_arr = _k_weight(audio, sr)
+    kw_power = np.sum(kw_arr * kw_arr, axis=1)
+    del kw_arr
+    loud_dict = measure_lufs_and_true_peak(audio, sr, precomputed_kw_power=kw_power)
     loud_metrics = LoudnessMetrics(**loud_dict)
-    loud_dist = compute_loudness_distribution(audio, sr, loud_dict)
+    loud_dist = compute_loudness_distribution(audio, sr, loud_dict, precomputed_kw_power=kw_power)
     stereo = _stereo_metrics(audio, sr)
     spectrum_8, diag = _spectrum_and_diagnostics(audio, sr)
 
@@ -194,6 +218,25 @@ def analyze_audio(
         sr,
         track_lufs=loud_metrics.integrated_lufs,
         track_spec_rel=dump_model(spectrum_8),
+        precomputed_kw_power=kw_power,
+    )
+
+    psycho = compute_psychoacoustic_analysis(audio, sr, integrated_lufs=loud_metrics.integrated_lufs)
+    masking = compute_auditory_masking_intelligence(
+        audio,
+        sr,
+        psycho=psycho,
+        spectrum_8=spectrum_8,
+        spectral=spectral_intel,
+        sections=sections,
+    )
+    perceptual_dyn = compute_perceptual_dynamics_intelligence(
+        audio,
+        sr,
+        loudness=loud_metrics,
+        loud_dist=loud_dist,
+        transients=transients,
+        sections=sections,
     )
 
     reference_delta_db = None
@@ -211,7 +254,24 @@ def analyze_audio(
             mix_spectral=spectral_intel,
             mix_sections=sections,
             ref_path=ref_path,
+            mix_psycho=psycho,
+            mix_masking=masking,
+            mix_perceptual_dyn=perceptual_dyn,
         )
+
+    fatigue = compute_listening_fatigue_indicators(
+        psycho=psycho,
+        perceptual_dyn=perceptual_dyn,
+        loudness=loud_metrics,
+        loud_dist=loud_dist,
+        transients=transients,
+        spectrum_8=spectrum_8,
+        spectral=spectral_intel,
+        preflight=diag,
+        duration_sec=duration_sec,
+        genre=genre,
+        ref_intel=ref_intel,
+    )
 
     diagnostics = build_mastering_diagnostics(
         loudness=loud_metrics,
@@ -225,6 +285,10 @@ def analyze_audio(
         target_lufs=target_lufs,
         ceiling_dbtp=ceiling_dbtp,
         ref_intel=ref_intel,
+        psycho=psycho,
+        masking=masking,
+        perceptual_dyn=perceptual_dyn,
+        fatigue=fatigue,
     )
     guidance = build_processor_guidance(
         loudness=loud_metrics,
@@ -251,7 +315,7 @@ def analyze_audio(
     report = AnalysisReport(
         file=FileInfo(
             name=loaded.path.name,
-            duration_sec=round(loaded.data.shape[0] / loaded.sample_rate, 2),
+            duration_sec=duration_sec,
             sample_rate_hz=loaded.sample_rate,
             bit_depth=loaded.bit_depth,
             channels=loaded.channels,
@@ -270,6 +334,10 @@ def analyze_audio(
         loudness_distribution=loud_dist,
         transients=transients,
         spectral_intelligence=spectral_intel,
+        psychoacoustics=psycho,
+        masking_intelligence=masking,
+        perceptual_dynamics=perceptual_dyn,
+        listening_fatigue=fatigue,
         musical_sections=sections,
         mastering_diagnostics=diagnostics,
         processor_guidance=guidance,
@@ -285,7 +353,7 @@ def analyze_audio(
 def _recipe_skeleton_dict(target_lufs: float, ceiling_dbtp: float, sample_rate_hz: int = 48000) -> dict[str, Any]:
     return {
         "schema_version": "recipe.v1",
-        "rationale": "Concise mastering notes based on the analysis metrics.",
+        "rationale": "Concise mastering notes based on physical and psychoacoustic evidence.",
         "chain": [
             {
                 "module": "pre_stage",
@@ -382,11 +450,25 @@ def _compact_privacy_safe_analysis_dict(report: AnalysisReport) -> dict[str, Any
     d = copy.deepcopy(dump_model(report))
     ext = Path(report.file.name).suffix.lower() or ".wav"
     d["file"]["name"] = f"source_mix{ext}"
-    # Keep prompt compact by omitting dense 48-point raw plotting arrays already covered by 31-band RTA
+    # Omit dense raw plotting curves already represented by 31-band RTA and Bark/ERB summaries
     spec_i = d.get("spectral_intelligence")
     if isinstance(spec_i, dict):
         spec_i.pop("smoothed_curve_hz", None)
         spec_i.pop("smoothed_curve_rel_db", None)
+    psy = d.get("psychoacoustics")
+    if isinstance(psy, dict) and isinstance(psy.get("erb_bands"), list):
+        # Compact 24 verbose ERB objects into key-value summary maps for token efficiency
+        erb_list = psy.pop("erb_bands")
+        psy["erb_perceptual_rel_db"] = {
+            f"{b['center_hz']:g}Hz": b["perceptual_weighted_rel_db"]
+            for b in erb_list
+            if b.get("available") and b.get("perceptual_weighted_rel_db") is not None
+        }
+        psy["erb_audible_margin_db"] = {
+            f"{b['center_hz']:g}Hz": b["audible_margin_db"]
+            for b in erb_list
+            if b.get("available") and b.get("audible_margin_db") is not None
+        }
     return d
 
 
@@ -399,8 +481,8 @@ def build_ai_prompt(report: AnalysisReport) -> str:
         indent=2,
     )
     ref_note = (
-        "- `target_context.reference_delta_db` and `reference_intelligence` report `ref - mix` deltas "
-        "(positive = reference has more energy; treat as musical context, never blind 1:1 EQ curve matching).\n"
+        "- `target_context.reference_delta_db` and `reference_intelligence` report loudness-matched `ref - mix` physical & ERB deltas "
+        "(positive = reference has more energy; separate measurable headroom facts from artistic choices—never clone a reference EQ/compression curve 1:1).\n"
         if report.target_context.reference_delta_db
         else ""
     )
@@ -413,6 +495,33 @@ def build_ai_prompt(report: AnalysisReport) -> str:
             f"headroom {f.available_peak_headroom_db:+.2f} dB, est peak reduction ~{f.estimated_peak_reduction_db:.2f} dB "
             f"(source PLR {f.source_plr_db:.1f} dB). {f.dynamics_tradeoff_summary}"
         )
+    if report.psychoacoustics is not None and not report.psychoacoustics.is_silent:
+        p = report.psychoacoustics
+        brief_lines.append(
+            f"- Psychoacoustic Balance (uncalibrated relative weighting): perceptual centroid {p.perceptual_centroid_hz:.0f} Hz "
+            f"({p.perceptual_centroid_cam:.1f} Cam), warmth-vs-glare {p.perceptual_warmth_to_glare_db:+.2f} dB, "
+            f"auditory contrast {p.perceptual_spectral_contrast_db:.2f} dB, Bark {p.bark_region_rel_db}"
+        )
+    if report.masking_intelligence is not None and report.masking_intelligence.findings:
+        m_str = "; ".join(
+            f"{mf.finding_id} ({mf.masker_range_hz[0]:.0f}-{mf.masker_range_hz[1]:.0f}Hz -> "
+            f"{mf.masked_range_hz[0]:.0f}-{mf.masked_range_hz[1]:.0f}Hz, margin {mf.estimated_masking_margin_db:+.1f} dB, conf={mf.confidence:.2f})"
+            for mf in report.masking_intelligence.findings[:4]
+        )
+        brief_lines.append(f"- Potential Auditory Masking (weigh vs intentional arrangement): {m_str}")
+    if report.perceptual_dynamics is not None:
+        pd = report.perceptual_dynamics
+        ind_ids = [i.indicator_id for i in pd.indicators]
+        brief_lines.append(
+            f"- Perceptual Dynamics: loudness-invariant punch {pd.loudness_invariant_punch_db:.1f} dB, "
+            f"attack/sustain {pd.attack_to_sustain_db:.1f} dB, micro/macro contrast {pd.micro_contrast_50ms_db:.1f} dB / {pd.macro_contrast_3s_lu:.1f} LU"
+            + (f", indicators={ind_ids}" if ind_ids else "")
+        )
+    if report.listening_fatigue is not None and report.listening_fatigue.indicators:
+        f_str = "; ".join(
+            f"{fi.factor_id} ({fi.severity})" for fi in report.listening_fatigue.indicators[:4]
+        )
+        brief_lines.append(f"- Experimental Fatigue Risk Indicators: {f_str}")
     if report.musical_sections:
         sec_str = "; ".join(
             f"{s.section_id} ({s.start_sec:.1f}-{s.end_sec:.1f}s, {s.loudness_lufs:.1f} LUFS, "
@@ -448,11 +557,12 @@ def build_ai_prompt(report: AnalysisReport) -> str:
         "Rules:\n"
         "- Strict schema (`extra=\"forbid\"`): use ONLY keys supported by the authoritative schema; the skeleton is a minimal example.\n"
         "- Allowed module names: pre_stage, eq, bus_comp, saturation, imager, limiter, deesser, clipper, multiband, resonance, transient, upward_comp, exciter, low_end, spectral_balance, dynamic_stereo.\n"
-        "- Select processors strictly from measured evidence in `mastering_diagnostics` and `processor_guidance`; set `bypass: true` for unnecessary stages.\n"
-        "- Do not treat every spectral slope or genre label as a defect; preserve intentional section-to-section dynamic and stereo contrasts.\n"
-        "- Prefer dynamic EQ (`dynamic_db` on minimum-phase `bell` bands) before deep static EQ cuts for intermittent resonances or harsh surges.\n"
-        "- Preserve important percussive/musical transients; avoid redundant or conflicting processors.\n"
-        "- Place `limiter` last with `bypass: false` and `ceiling_dbtp <= -1.0`. Note: the local closed-loop optimizer adjusts only final limiter gain trim and codec ceiling headroom within `max_gr_db` and never alters upstream artistic stages.\n"
+        "- Evidence-based minimal processing: select processors strictly from measured evidence in `mastering_diagnostics`, `masking_intelligence`, `perceptual_dynamics`, and `processor_guidance`; set `bypass: true` for unnecessary stages.\n"
+        "- Distinguish corrective processing (DC/subsonic HPF, dynamic resonance/masking relief, mono bass protection) from creative enhancement (gentle bus glue, subtle parallel saturation, M/S air) and explain both in `rationale`.\n"
+        "- Preserve intentional musical character, arrangement density, transient punch, and section-to-section dynamic/stereo contrasts; do not automatically carve out frequencies solely because masking overlap is estimated.\n"
+        "- Avoid excessive static corrective EQ: prefer gentle +/-0.5 to 2.5 dB moves and use `dynamic_db` on minimum-phase `bell` bands for intermittent resonances, climax buildup, or ear-canal glare.\n"
+        "- Consider perceptual trade-offs (pushing loudness vs transient smearing, flat-top limiting, and 2-5 kHz listening fatigue).\n"
+        "- Place `limiter` last with `bypass: false` and `ceiling_dbtp <= -1.0`. By default the local closed-loop optimizer adjusts only final limiter gain trim and codec ceiling headroom within `max_gr_db` and never alters upstream artistic stages unless `perceptual_optimization` is explicitly enabled.\n"
         "- Respect safe mastering bounds: EQ gain [-12, +12] dB (max 6 bands), comp ratio [1.0, 8.0], "
         "saturation drive [0, 12] dB, limiter ceiling [-3.0, -0.1] dBTP.\n"
         f"{ref_note}"
@@ -539,8 +649,17 @@ def build_qc_report(
     )
 
 
+def _redact_metadata_dict(recipe_dict: dict[str, Any] | None) -> None:
+    if isinstance(recipe_dict, dict) and isinstance(recipe_dict.get("export"), dict):
+        meta = recipe_dict["export"].get("metadata")
+        if isinstance(meta, dict):
+            for k in ("title", "artist", "album", "isrc"):
+                if meta.get(k):
+                    meta[k] = "<redacted>"
+
+
 def _sanitize_qc_for_prompt(qc_dict: dict[str, Any]) -> dict[str, Any]:
-    """Redact local filesystem paths from `qc_delta.v1` before copying to external AI clipboard."""
+    """Redact local filesystem paths, private metadata, and redundant passport copies before external AI copy."""
     clean = copy.deepcopy(qc_dict)
     if clean.get("output_file"):
         ext = Path(str(clean["output_file"])).suffix.lower() or ".wav"
@@ -548,6 +667,12 @@ def _sanitize_qc_for_prompt(qc_dict: dict[str, Any]) -> dict[str, Any]:
     for eng in clean.get("processing_engines") or []:
         if isinstance(eng, dict) and eng.get("plugin_path"):
             eng["plugin_path"] = None
+    _redact_metadata_dict(clean.get("requested_recipe"))
+    _redact_metadata_dict(clean.get("effective_recipe"))
+    # Keep perceptual_diagnostics summary from quality_passport while omitting duplicate recipe/engine blobs
+    passport = clean.pop("quality_passport", None)
+    if isinstance(passport, dict) and passport.get("perceptual_diagnostics"):
+        clean["perceptual_diagnostics_summary"] = passport["perceptual_diagnostics"]
     return clean
 
 
@@ -590,6 +715,13 @@ def build_pass2_qc_prompt(
             f"effective ceiling={opt.get('effective_ceiling_dbtp')} dBTP, "
             f"gain trim={opt.get('applied_gain_offset_db', 0.0):+.2f} dB ({opt.get('stop_reason', '')})"
         )
+        popt = opt.get("perceptual_optimization")
+        if isinstance(popt, dict) and popt.get("enabled"):
+            summary_lines.append(
+                f"- Perceptual Candidate Search: evaluated {popt.get('candidates_evaluated', 0)} candidate(s), "
+                f"selected='{popt.get('selected_candidate_id')}', improved_over_baseline={popt.get('improved_over_baseline')} "
+                f"({popt.get('selection_rationale', '')})"
+            )
         if opt.get("transparent_limit_reached") and not opt.get("loudness_target_reached"):
             summary_lines.append(
                 "- Transparency Constraint Hit: Limiter alone could not push louder without exceeding dynamic/GR "
@@ -601,6 +733,15 @@ def build_pass2_qc_prompt(
                 f"- Codec Headroom Note: Optimizer lowered ceiling to {opt.get('effective_ceiling_dbtp')} dBTP "
                 "to prevent AAC/MP3 peak overshoot; keep `ceiling_dbtp` at or below this value."
             )
+
+    pdiag = qc_dict.get("perceptual_diagnostics_summary") or {}
+    if isinstance(pdiag, dict) and isinstance(pdiag.get("before_after_perceptual_dynamics"), dict):
+        bapd = pdiag["before_after_perceptual_dynamics"]
+        summary_lines.append(
+            f"- Perceptual Dynamics Delta (master vs source): punch {bapd.get('punch_delta_db', 0.0):+.2f} dB, "
+            f"attack/sustain {bapd.get('attack_to_sustain_delta_db', 0.0):+.2f} dB, "
+            f"macro contrast {bapd.get('macro_contrast_3s_delta_lu', 0.0):+.2f} LU"
+        )
 
     sec_qc = qc_dict.get("section_qc") or {}
     if sec_qc:
@@ -626,11 +767,7 @@ def build_pass2_qc_prompt(
             summary_lines.append(f"  * {item}")
 
     recipe_ref = copy.deepcopy(previous_recipe or qc_dict.get("requested_recipe") or qc_dict.get("effective_recipe"))
-    if isinstance(recipe_ref, dict) and isinstance(recipe_ref.get("export"), dict):
-        meta = recipe_ref["export"].get("metadata")
-        if isinstance(meta, dict):
-            # Avoid leaking unintended metadata strings unless user edits them locally
-            pass
+    _redact_metadata_dict(recipe_ref)
 
     sr_hz = int((qc_dict.get("effective_parameters") or {}).get("sample_rate_hz", 48000))
     skeleton_block = (
@@ -646,9 +783,10 @@ def build_pass2_qc_prompt(
     digest = "\n".join(summary_lines)
     return (
         "You are a senior mastering engineer performing Pass 2 refinement. Review the Pass 1 post-master "
-        "`qc_delta.v1` report, section-aware QC findings, and closed-loop optimization summary below, refine "
-        "the `recipe.v1` upstream processing to resolve any remaining tonal, dynamic, section-contrast, stereo, "
-        "or headroom issues, and return ONLY a valid `recipe.v1` JSON object (strict `extra=\"forbid\"`, "
+        "`qc_delta.v1` report, psychoacoustic/perceptual dynamics deltas, section-aware QC findings, and "
+        "closed-loop optimization summary below. Refine the `recipe.v1` upstream processing using minimal "
+        "evidence-based moves (distinguishing corrective fixes from creative polish, preserving transients and "
+        "musical contrast), and return ONLY a valid `recipe.v1` JSON object (strict `extra=\"forbid\"`, "
         "`limiter` last with `bypass: false`).\n\n"
         "Contract bounds: allowed modules = pre_stage, eq, bus_comp, saturation, imager, limiter, deesser, clipper, "
         "multiband, resonance, transient, upward_comp, exciter, low_end, spectral_balance, dynamic_stereo. "

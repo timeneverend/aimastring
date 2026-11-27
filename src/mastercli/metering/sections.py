@@ -67,6 +67,7 @@ def _measure_section_slice(
     track_spec_rel: dict[str, float],
     probable_role: Optional[str] = None,
     role_confidence: float = 0.0,
+    precomputed_kw_power: Optional[np.ndarray] = None,
 ) -> MusicalSectionProfile:
     n = len(seg)
     dur = round(max(0.0, end_sec - start_sec), 2)
@@ -93,8 +94,11 @@ def _measure_section_slice(
             stereo_width_ratio=0.0,
         )
 
-    kw = k_weight(seg, sr)
-    p_kw = np.sum(kw * kw, axis=1)
+    if precomputed_kw_power is not None and len(precomputed_kw_power) == n:
+        p_kw = precomputed_kw_power
+    else:
+        kw = k_weight(seg, sr)
+        p_kw = np.sum(kw * kw, axis=1)
     # Use gated loudness for sections >= 0.8s, else direct mean K-weighted loudness
     if n >= round(0.8 * sr):
         win = round(0.4 * sr)
@@ -174,6 +178,7 @@ def detect_musical_sections(
     *,
     track_lufs: float,
     track_spec_rel: dict[str, float],
+    precomputed_kw_power: Optional[np.ndarray] = None,
 ) -> list[MusicalSectionProfile]:
     """Detect deterministic, non-fragmented musical regions from loudness, spectral, stereo, and transient novelty."""
     arr = np.asarray(audio, dtype=np.float64)
@@ -232,8 +237,11 @@ def detect_musical_sections(
             )
         ]
 
-    kw = k_weight(arr, sr)
-    p_kw = np.sum(kw * kw, axis=1)
+    if precomputed_kw_power is not None and len(precomputed_kw_power) == n:
+        p_kw = precomputed_kw_power
+    else:
+        kw = k_weight(arr, sr)
+        p_kw = np.sum(kw * kw, axis=1)
     csum_kw = np.r_[0.0, np.cumsum(p_kw, dtype=np.float64)]
     frame_lufs = energy_lufs(np.maximum(0.0, (csum_kw[starts + win_n] - csum_kw[starts]) / win_n))
 
@@ -244,26 +252,27 @@ def detect_musical_sections(
     b_edges = [(20.0, 150.0), (150.0, 800.0), (800.0, 4000.0), (4000.0, 20000.0)]
     b_masks = [(freqs >= lo) & (freqs < min(hi, 0.49 * sr)) for lo, hi in b_edges]
 
-    spec_vecs = np.zeros((n_frames, 4), dtype=np.float64)
-    width_series = np.zeros(n_frames, dtype=np.float64)
-    crest_series = np.zeros(n_frames, dtype=np.float64)
+    blocks = arr[: n_frames * win_n].reshape(n_frames, win_n, arr.shape[1])
+    L_b = blocks[:, :, 0]
+    R_b = blocks[:, :, 1] if arr.shape[1] > 1 else L_b
+    mid_b = 0.5 * (L_b + R_b)
+    side_b = 0.5 * (L_b - R_b)
+    m_rms_b = np.sqrt(np.mean(mid_b * mid_b, axis=1)) + 1e-12
+    s_rms_b = np.sqrt(np.mean(side_b * side_b, axis=1))
+    width_series = np.where(m_rms_b > 1e-6, np.minimum(3.0, s_rms_b / m_rms_b), 0.0)
+    pk_b = np.max(np.abs(blocks), axis=(1, 2))
+    tot_rms_b = np.sqrt(np.mean(blocks * blocks, axis=(1, 2))) + 1e-12
+    crest_series = np.where(
+        tot_rms_b > 1e-6, np.maximum(0.0, 20.0 * np.log10(np.maximum(pk_b, 1e-12) / tot_rms_b)), 0.0
+    )
 
-    for idx_f, st in enumerate(starts):
-        seg = arr[st : st + win_n]
-        mid = 0.5 * (seg[:, 0] + seg[:, 1])
-        side = 0.5 * (seg[:, 0] - seg[:, 1])
-        m_rms = float(np.sqrt(np.mean(mid * mid)) + 1e-12)
-        s_rms = float(np.sqrt(np.mean(side * side)))
-        width_series[idx_f] = min(3.0, s_rms / m_rms) if m_rms > 1e-6 else 0.0
-        pk = float(np.max(np.abs(seg)))
-        tot_rms = float(np.sqrt(np.mean(seg * seg)) + 1e-12)
-        crest_series[idx_f] = max(0.0, 20.0 * np.log10(max(pk, 1e-12) / tot_rms)) if tot_rms > 1e-6 else 0.0
-
-        fft_seg = mid[:n_fft] * win_fft
-        mag2 = np.abs(np.fft.rfft(fft_seg)) ** 2
-        vals = [10.0 * np.log10(float(np.sum(mag2[m])) + 1e-18) if np.any(m) else -90.0 for m in b_masks]
-        v_arr = np.array(vals, dtype=np.float64)
-        spec_vecs[idx_f] = v_arr - np.mean(v_arr)
+    mag2_mat = np.abs(np.fft.rfft(mid_b[:, :n_fft] * win_fft[None, :], axis=1)) ** 2
+    spec_cols = [
+        (10.0 * np.log10(np.sum(mag2_mat[:, m], axis=1) + 1e-18) if np.any(m) else np.full(n_frames, -90.0))
+        for m in b_masks
+    ]
+    spec_raw = np.column_stack(spec_cols)
+    spec_vecs = spec_raw - np.mean(spec_raw, axis=1, keepdims=True)
 
     active_frames = frame_lufs > -65.0
     active_lufs = frame_lufs[active_frames] if np.any(active_frames) else frame_lufs
@@ -285,6 +294,7 @@ def detect_musical_sections(
                 track_spec_rel=track_spec_rel,
                 probable_role="sustained_program",
                 role_confidence=0.85,
+                precomputed_kw_power=p_kw,
             )
         ]
 
@@ -438,12 +448,17 @@ def evaluate_section_qc(
     source_sections: Optional[list[MusicalSectionProfile]] = None,
     limiter_gr_db_series: Optional[np.ndarray] = None,
     limiter_series_sr: Optional[int] = None,
+    source_track_lufs: Optional[float] = None,
+    source_spec_rel: Optional[dict[str, float]] = None,
 ) -> SectionQcSummary:
     """Evaluate before/after mastering changes across identical source-aligned musical time regions."""
-    orig_loud_approx_kw = k_weight(orig_audio, orig_sr)
-    orig_p = np.sum(orig_loud_approx_kw * orig_loud_approx_kw, axis=1)
-    orig_track_lufs = float(energy_lufs(float(np.mean(orig_p)))) if len(orig_p) else FLOOR
-    orig_spec_rel = _fast_slice_spectrum_8band(orig_audio, orig_sr)
+    if source_track_lufs is not None:
+        orig_track_lufs = float(source_track_lufs)
+    else:
+        orig_loud_approx_kw = k_weight(orig_audio, orig_sr)
+        orig_p = np.sum(orig_loud_approx_kw * orig_loud_approx_kw, axis=1)
+        orig_track_lufs = float(energy_lufs(float(np.mean(orig_p)))) if len(orig_p) else FLOOR
+    orig_spec_rel = source_spec_rel if source_spec_rel is not None else _fast_slice_spectrum_8band(orig_audio, orig_sr)
 
     sections = (
         source_sections
@@ -471,16 +486,20 @@ def evaluate_section_qc(
         i0_m = max(0, min(len(master_audio), int(round(s_t * master_sr))))
         i1_m = max(i0_m + 1, min(len(master_audio), int(round(e_t * master_sr))))
 
-        src_prof = _measure_section_slice(
-            orig_audio[i0_s:i1_s],
-            orig_sr,
-            section_id=sec.section_id,
-            start_sec=s_t,
-            end_sec=e_t,
-            track_lufs=orig_track_lufs,
-            track_spec_rel=orig_spec_rel,
-            probable_role=sec.probable_role,
-            role_confidence=sec.role_confidence,
+        src_prof = (
+            sec
+            if source_sections is not None
+            else _measure_section_slice(
+                orig_audio[i0_s:i1_s],
+                orig_sr,
+                section_id=sec.section_id,
+                start_sec=s_t,
+                end_sec=e_t,
+                track_lufs=orig_track_lufs,
+                track_spec_rel=orig_spec_rel,
+                probable_role=sec.probable_role,
+                role_confidence=sec.role_confidence,
+            )
         )
         mst_prof = _measure_section_slice(
             master_audio[i0_m:i1_m],

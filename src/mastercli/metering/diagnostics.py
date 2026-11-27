@@ -4,11 +4,15 @@ from typing import Any, Optional
 
 from mastercli.schemas.analysis import DiagnosticsInfo, LoudnessMetrics, SpectrumBands, StereoMetrics
 from mastercli.schemas.intelligence import (
+    ListeningFatigueAnalysis,
     LoudnessDistribution,
+    MaskingAnalysis,
     MasteringDiagnostic,
     MasteringFeasibility,
     MusicalSectionProfile,
+    PerceptualDynamicsAnalysis,
     ProcessorGuidanceItem,
+    PsychoacousticAnalysis,
     ReferenceIntelligence,
     SpectralIntelligence,
     TransientAnalysis,
@@ -47,6 +51,10 @@ def build_mastering_diagnostics(
     target_lufs: float,
     ceiling_dbtp: float,
     ref_intel: Optional[ReferenceIntelligence] = None,
+    psycho: Optional[PsychoacousticAnalysis] = None,
+    masking: Optional[MaskingAnalysis] = None,
+    perceptual_dyn: Optional[PerceptualDynamicsAnalysis] = None,
+    fatigue: Optional[ListeningFatigueAnalysis] = None,
 ) -> list[MasteringDiagnostic]:
     """Generate evidence-based mastering diagnostics across low-end, midrange, HF, dynamics, and stereo."""
     findings: list[MasteringDiagnostic] = []
@@ -502,6 +510,47 @@ def build_mastering_diagnostics(
                     better_in_mix=False,
                 )
             )
+
+    # --- 6. PERCEPTUAL MASKING & DYNAMICS ENRICHMENT ---
+    _ = psycho, fatigue
+    if masking is not None:
+        for mf in masking.findings[:2]:
+            if mf.confidence >= 0.62:
+                findings.append(
+                    MasteringDiagnostic(
+                        finding_id=mf.finding_id,
+                        domain="masking",
+                        description=f"{mf.estimated_relationship} {mf.arrangement_vs_masking_note}",
+                        severity="moderate" if mf.confidence >= 0.78 else "advisory",
+                        confidence=mf.confidence,
+                        supporting_measurements={
+                            **mf.relative_energy_measurements,
+                            "temporal_overlap_ratio": mf.temporal_overlap_ratio,
+                        },
+                        frequency_range_hz=mf.masked_range_hz,
+                        time_ranges_sec=mf.time_ranges_sec,
+                        recommended_processors=mf.suggested_processors,
+                        potential_risks=mf.adverse_processing_risks,
+                        better_in_mix=False,
+                    )
+                )
+
+    if perceptual_dyn is not None:
+        for pd_ind in perceptual_dyn.indicators:
+            if pd_ind.indicator_id in ("pumping_risk", "transient_smearing") and pd_ind.confidence >= 0.62:
+                findings.append(
+                    MasteringDiagnostic(
+                        finding_id=f"dyn_perceptual_{pd_ind.indicator_id}",
+                        domain="dynamics",
+                        description=pd_ind.interpretation,
+                        severity=pd_ind.severity,
+                        confidence=pd_ind.confidence,
+                        supporting_measurements=pd_ind.supporting_measurements,
+                        recommended_processors=["limiter", "bus_comp"],
+                        potential_risks=["Slow compressor attack (>=30 ms) and sidechain HPF (>=90 Hz) reduce low-end pumping and preserve leading transients."],
+                        better_in_mix=False,
+                    )
+                )
 
     return findings
 

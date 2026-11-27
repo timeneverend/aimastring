@@ -138,8 +138,27 @@ class ExportSettings(StrictModel):
     metadata: TrackMetadata = Field(default_factory=TrackMetadata)
 
 
+AuthorizedPerceptualParam = Literal[
+    "eq.dynamic_db",
+    "bus_comp.ratio",
+    "bus_comp.threshold_db",
+    "saturation.drive_db",
+    "clipper.drive_db",
+    "limiter.gain_offset_db",
+    "limiter.ceiling_dbtp",
+]
+
+
+class PerceptualOptimizationConfig(StrictModel):
+    enabled: bool = False
+    authorized_parameters: list[AuthorizedPerceptualParam] = Field(default_factory=list)
+    max_candidates: int = Field(4, ge=1, le=8)
+    parameter_bounds: dict[str, list[float]] = Field(default_factory=dict)
+
+
 class MasteringRecipe(StrictModel):
     schema_version: Literal["recipe.v1"] = "recipe.v1"
     rationale: str = ""
     chain: list[ChainModule]
     export: ExportSettings = Field(default_factory=ExportSettings)
+    perceptual_optimization: Optional[PerceptualOptimizationConfig] = None

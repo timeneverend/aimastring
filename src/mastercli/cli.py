@@ -54,6 +54,20 @@ def main(argv: list[str] | None = None) -> int:
     p_bt.add_argument("--export-dry-ab", action="store_true")
     p_bt.add_argument("--plots", action="store_true")
 
+    p_bm = sub.add_parser("benchmark", help="Run reproducible DSP, oversampling, and metering benchmark suite.")
+    p_bm.add_argument("--extended", action="store_true", help="Run multi-sample-rate extended validation.")
+    p_bm.add_argument("--ffmpeg", action="store_true", help="Include FFmpeg ebur128 cross-check when available.")
+    p_bm.add_argument("--out", default="", help="Optional JSON output file path.")
+
+    p_lt = sub.add_parser("listening-test", help="Export loudness-matched blind ABX or multi-stimulus listening pack.")
+    p_lt.add_argument("reference_wav", help="Reference or dry mix WAV.")
+    p_lt.add_argument("master_wav", help="Primary master WAV candidate.")
+    p_lt.add_argument("--extra", nargs="*", default=[], help="Optional additional candidate WAV paths.")
+    p_lt.add_argument("--mode", choices=["impairment_preference", "abx"], default="impairment_preference")
+    p_lt.add_argument("--seed", type=int, default=42)
+    p_lt.add_argument("--duration", type=float, default=12.0)
+    p_lt.add_argument("--out", default="", help="Output folder (defaults to <master_dir>/listening_test).")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "analyze":
@@ -115,6 +129,39 @@ def main(argv: list[str] | None = None) -> int:
             export_plots=args.plots,
         )
         print(res.summary_path.read_text(encoding="utf-8"))
+        return 0
+
+    if args.cmd == "benchmark":
+        from mastercli.benchmark.suite import run_dsp_benchmark_suite
+
+        report = run_dsp_benchmark_suite(
+            mode="extended" if args.extended else "quick",
+            include_ffmpeg=bool(args.ffmpeg),
+        )
+        txt = json.dumps(report, indent=2)
+        if args.out:
+            Path(args.out).write_text(txt, encoding="utf-8")
+            print(f"Saved benchmark report -> {args.out}")
+        else:
+            print(txt)
+        return 0 if report["all_passed"] else 1
+
+    if args.cmd == "listening-test":
+        from mastercli.workflow.listening_test import export_listening_test_pack
+
+        cands: dict[str, str | Path] = {"master": args.master_wav}
+        for idx, extra_p in enumerate(args.extra, start=1):
+            cands[f"alt_{idx}_{Path(extra_p).stem}"] = extra_p
+        out_dir = Path(args.out) if args.out else (Path(args.master_wav).parent / "listening_test")
+        pack = export_listening_test_pack(
+            args.reference_wav,
+            cands,
+            out_dir,
+            mode=args.mode,
+            excerpt_duration_sec=args.duration,
+            seed=args.seed,
+        )
+        print(json.dumps(pack, indent=2))
         return 0
 
     return 0

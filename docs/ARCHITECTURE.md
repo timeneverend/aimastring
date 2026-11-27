@@ -2,37 +2,42 @@
 
 ## Two-Process Isolation & Crash Recovery Model
 - **Process A — PySide6 Desktop UI (`src/mastercli/ui/main_window.py`)**:
-  - Handles file selection, drag-and-drop, clipboard copy/paste, Pydantic validation preview, and QC display.
+  - Preserves the exact 5-row dark-studio UI layout, controls, and manual AI chat workflow.
   - **Never** imports `pedalboard` or loads VST3 plugins directly.
   - Launches `mastercli.core.worker` via `QProcess` with local `src/` prepended to `PYTHONPATH`.
-  - Distinguishes **native C++ VST3 crashes** (`QProcess.CrashExit`, POSIX signals `< 0`, or Windows NTSTATUS `>= 0x80000000`) from catchable Python JSON errors, automatically retrying `master` once with `--no-vst3 --vst3-crash-recovered` so mastering completes cleanly via built-in `float64` DSP and records `fallback_type: "native_crash"`.
+  - Distinguishes **native C++ VST3 crashes** (`QProcess.CrashExit`, POSIX signals `< 0`, or Windows NTSTATUS `>= 0x80000000`) from catchable Python JSON errors, automatically retrying `master` once with `--no-vst3 --vst3-crash-recovered` (`fallback_type: "native_crash"`).
 - **Process B — Subprocess Worker (`src/mastercli/core/worker.py`)**:
   - Invoked via `QProcess` (or directly via `mastercli` CLI).
-  - Streams newline-delimited JSON progress events to `stdout`: `{"event": "progress", "stage": "bus_comp", "pct": 50}`.
-  - Exits cleanly after rendering `final.wav` and `qc_report.json`, releasing all C++/VST3 memory.
+  - Streams newline-delimited JSON progress events to `stdout` and writes verified audio, `.qc.json`, `.recipe.json`, `.stages.json`, and `.passport.json` sidecars.
 
-## Musical Intelligence & Metering Pipeline (`src/mastercli/metering/`)
+## Physical, Musical & Psychoacoustic Metering Pipeline (`src/mastercli/metering/`)
 1. **Source Fingerprinting & Deterministic Cache (`metering/cache.py`)**:
-   - Computes streaming SHA-256 `SourceFingerprint` (`sha256`, `sample_rate_hz`, `channels`, `num_samples`, `duration_sec`, `analyzer_version`).
-   - Bounded LRU `GLOBAL_ANALYSIS_CACHE` caches `AnalysisReport` strictly by `(analyzer_version, source_sha256, target_lufs, ceiling_dbtp, genre, ref_sha256)` and invalidates automatically on any content or target change.
-2. **Advanced Spectral & Transient Intelligence (`metering/spectral.py`)**:
-   - Single-pass Parseval-normalized Hann FFT/STFT (up to `32768` pts, bounded frame sampling on long files) producing ISO 31-band 1/3-octave RTA (explicitly marking bands above Nyquist or below clip resolution as `available=False` / `None`), 48-point smoothed curve, L/R & Mid/Side 8-band spectra, 5-band frequency-dependent cross-spectral correlation and mono loss, spectral centroid/roll-off/flux, and temporal-persistence-verified narrowband resonance indicators.
-   - Computes gated loudness percentiles, PLR/PSR (`LoudnessDistribution`), frequency-dependent crest factors (`low_20_200`, `mid_200_3k`, `high_3k_20k`), and strictly scale-invariant 5ms/100ms transient punch & 10ms log-onset density (`TransientAnalysis`).
-3. **Time-Segmented Musical Analysis & Source-Aligned Section QC (`metering/sections.py`)**:
-   - Detects non-fragmented structural regions from loudness, 4-band spectral, stereo width, crest, and silence-boundary novelty on a `0.5 s` grid; keeps neutral labels (`Section A`, `Quiet region`, `High-energy region`) unless multi-factor confidence (`>= 0.65`) supports `probable_role`.
-   - `evaluate_section_qc()` evaluates source and master on **identical source-aligned `[start_sec, end_sec]` time spans** (even across SRC such as `48 kHz -> 44.1 kHz`), attributing 100 Hz max-pooled limiter GR per section and flagging transient crunch, macro-contrast collapse, bass over-compression, HF harshness jumps, mono loss, or stereo narrowing.
-4. **Diagnostics, Processor Selection Guidance & Feasibility (`metering/diagnostics.py`)**:
-   - Generates evidence-backed findings across `low_end`, `midrange`, `high_frequency`, `dynamics`, and `stereo` domains (with `confidence`, `frequency_range_hz`, `time_ranges_sec`, `potential_risks`, and `better_in_mix`), maps them to all 16 supported `recipe.v1` modules with conflict protection, and estimates pre-render `MasteringFeasibility` (explicitly non-guaranteed).
+   - Streaming SHA-256 `SourceFingerprint` (`analyzer_version = "intelligence.v3"`) and bounded LRU `GLOBAL_ANALYSIS_CACHE` keyed by `(analyzer_version, source_sha256, target_lufs, ceiling_dbtp, genre, ref_sha256)`.
+2. **Independently Cross-Validated Precision Metering (`metering/precision.py`, `metering/validation.py`)**:
+   - Arbitrary-sample-rate analytical K-weighting (De Man parameterization), `400 ms` momentary (`100 ms` hop), `3.0 s` short-term & EBU Tech 3342 LRA (`100 ms` / `10 Hz` hop with `-70 LUFS` absolute and `-10 LU` / `-20 LU` relative gates), and chunked Kaiser polyphase inter-sample True-Peak detection.
+3. **Physical Spectral & Transient Intelligence (`metering/spectral.py`)**:
+   - Parseval-normalized Hann FFT/STFT producing ISO 31-band 1/3-octave RTA (`available=False` / `None` above Nyquist), L/R & Mid/Side 8-band spectra, 5-band phase correlation & mono loss, spectral centroid/roll-off/flux, persistent narrowband resonances, `LoudnessDistribution` (PLR, PSR, percentiles), and scale-invariant `TransientAnalysis`.
+4. **Deterministic Psychoacoustic, Masking, Perceptual Dynamics & Fatigue Engine (`metering/psychoacoustic.py`)**:
+   - **Psychoacoustics**: 24 Glasberg-Moore (1990) ERB gammatone-magnitude bands, Traunmueller Bark macro regions, uncalibrated Terhardt outer/middle-ear relative sensitivity weighting (`calibrated_spl_available=False`), level-adaptive asymmetric Bark spreading excitation, simultaneous masking thresholds, and loudness-dependent tonal interpretation.
+   - **Auditory Masking**: Evaluates upward bass-to-low-mid spread, persistent low-mid concentration, midrange competition, upper-mid shadowing of air, temporal co-activation overlap, and climax congestion—explicitly distinguishing possible masking from intentional dense musical arrangement.
+   - **Perceptual Dynamics**: Evaluates 2ms/5ms transient snap, onset attack-to-sustain ratio, 4-band transient-to-sustain, 50ms/400ms/3s temporal contrast, flat-top limiting density, low-triggered high-mid pumping modulation, and strictly scale-invariant punch.
+   - **Experimental Fatigue Risk Factors**: Reports individual mechanism-level risk contributors (`experimental=True`, genre/reference aware, zero universal fatigue score).
+5. **Time-Segmented Musical Analysis & Diagnostics (`metering/sections.py`, `metering/diagnostics.py`)**:
+   - Non-fragmented structural novelty segmentation, source-aligned post-master `section_qc` across SRC, 16-module processor selection guidance, and non-guaranteed pre-render `MasteringFeasibility`.
 
-## Serial Mastering Chain & Closed-Loop Optimizer (`core/engine.py`, `core/optimizer.py`, `dsp/`)
-1. **Stages**: `pre_stage`, `eq` (minimum/linear phase + dynamic minimum-phase bells), `bus_comp`, `saturation`, `imager`, optional built-in modules (`deesser`, `clipper`, `multiband`, `resonance`, `transient`, `upward_comp`, `exciter`, `low_end`, `spectral_balance`, `dynamic_stereo`), and mandatory final `limiter`.
-2. **Closed-Loop Safety Invariants**:
-   - Upstream stages run deterministically from the original `float64` mix; EQ, compression, saturation, and stereo parameters are **never** silently altered.
-   - **Hard Acceptance Gate**: Candidates violating finiteness, unexpected clipping, `requested_ceiling_dbtp + 0.02 dB`, or `max_gr_db` policy are marked `valid=False` and can **never** be chosen by weighted score. If zero valid candidates exist, promotion aborts and any pre-existing `output_wav` is preserved intact.
-   - **3-Stage True-Peak & Independent Post-Promotion Verification (`io/exporter.py`, `core/optimizer.py`)**: Verifies True Peaks post-DSP, post-SRC, post-export, and again independently after atomic `os.replace` promotion (with rollback backup).
-   - **Codec-Aware Ceiling Optimization (`workflow/codec_sim.py`)**: Distinguishes `PASS` (`codec_verified=True`), `WARN`, `SKIPPED`, and `NOT_RUN`; conservatively lowers `effective_ceiling_dbtp` when AAC 256k / MP3 320k peaks exceed `0.0 dBTP`.
+## Validated DSP Engine, Oversampling & Multi-Objective Optimizer (`dsp/`, `core/`, `benchmark/`)
+1. **Precision Linear-Phase Polyphase Oversampling (`dsp/oversampling.py`)**:
+   - Odd-length symmetric Kaiser (`beta=9.0`, `half_len_1x=64`) FIR (`< 0.002 dB` passband droop at `20 kHz @ 44.1 kHz`, `> 85 dB` stopband attenuation, `0` net sample latency) with overlap-save chunking (`DEFAULT_CHUNK_FRAMES_1X = 262144`) so long tracks maintain bounded RAM.
+2. **Upgraded Built-In `float64` Processors (`dsp/pro.py`, `dsp/core_upgrade.py`, `dsp/effects.py`)**:
+   - Composite analytical DFT Type-I FIR linear-phase EQ, causal 1.5 ms peak-hold ripple-free compressor detector, zero-phase 5 Hz dynamic DC-blocked tube saturation, zero-phase LR4 complementary crossovers (`low + high == x`), 75%-overlap WOLA STFT spectral resonance suppressor, and chunked lookahead True-Peak limiter.
+   - Audited continuously by `src/mastercli/benchmark/` (`mastercli benchmark --extended --ffmpeg`).
+3. **Closed-Loop Technical & Optional Constrained Perceptual Optimizer (`core/optimizer.py`)**:
+   - **Default Mode**: Optimizes only final limiter gain trim and codec-safe ceiling headroom; never alters upstream artistic parameters.
+   - **Opt-in Authorized Perceptual Mode (`recipe.perceptual_optimization`)**: Evaluates bounded variations only on active (`bypass=False`) explicitly authorized parameters using a serialized **stage-prefix cache** (automatically invalidating downstream cached audio whenever an upstream stage changes), enforces hard safety gates first, evaluates a 5-axis **Pareto frontier** (`loudness_error_lu`, `transient_loss_db`, `masking_crowding_db`, `glare_and_limiting_strain_db`, `section_contrast_loss_lu`—no arbitrary single sound-quality score), and retains baseline honestly whenever no candidate achieves a supported improvement.
+   - Writes reproducible `MasteringPassport` (`<master>.passport.json` and `qc.quality_passport`).
 
-## Release Workflows (`src/mastercli/workflow/`)
-- **Reference Intelligence (`workflow/ref_match.py`)**: Computes 8-band & 31-band loudness-invariant deltas, dynamic/transient/stereo deltas, and matched high-energy / low-energy region comparisons with arrangement-similarity confidence.
-- **Loudness-Matched Dry A/B (`workflow/ab_match.py`)** & **Static QC Plots (`workflow/plots.py`)**: Operate on the final verified master WAV.
-- **Batch / Album Mastering & Cohesion (`workflow/batch.py`, `workflow/metadata.py`)**: Executes sequenced per-track mastering (`target_lufs + loudness_offset_lu`), embeds BWF `bext` + ID3v2 / Vorbis ISRC metadata, writes CD-Text `.cue`, and appends cross-track `cohesion` diagnostics to `album_qc_summary.json` (diagnostic/advisory mode; automatic cross-track EQ/dynamics forcing is intentionally deferred).
+## Release & Evaluation Workflows (`src/mastercli/workflow/`)
+- **Perceptual Reference Intelligence (`workflow/ref_match.py`)**: Physical 8/31-band + 24-band ERB deltas, masking/perceptual-dynamics deltas, matched high/low-energy region comparisons, and measurable-vs-artistic guidance.
+- **Loudness-Matched Candidate Comparison (`workflow/ab_match.py`)**: Cross-correlation latency alignment, peak-safe common-LUFS matching (never modifying the delivery master WAV), and companion `_ab_comparison.json` diagnostics.
+- **Controlled Local Listening Tests (`workflow/listening_test.py`)**: Seeded blind multi-stimulus (`impairment_preference` with optional hidden reference) and `abx` discrimination packs (`mastercli listening-test`) with sealed keys and exact binomial $p$-value response scoring.
+- **Album Mastering & Cohesion (`workflow/batch.py`, `workflow/metadata.py`)**: Sequenced loudness alignment respecting `loudness_offset_lu`, BWF `bext`/ID3/Vorbis ISRC embedding, CD-Text `.cue`, and `album_qc_summary.json`.

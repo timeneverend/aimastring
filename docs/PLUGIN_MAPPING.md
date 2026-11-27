@@ -3,12 +3,12 @@
 ## Approved Open-Source Lineup
 | Stage | Plugin | License | OS | Fallback |
 | :--- | :--- | :--- | :--- | :--- |
-| `pre_stage` | Built-in Python (`scipy`) | BSD | All | Native |
-| `eq` | **FreeEQ8** (`FreeEQ8.vst3`) / ZL Equalizer | GPL-3.0 / AGPL-3.0 | Win, macOS, Linux | SciPy SOS/FIR EQ |
-| `bus_comp` | **Versatile Compressor** (`Versatile Compressor.vst3`) | Open-Source JUCE | Win, macOS, Linux | `pedalboard.Compressor` / Built-in |
-| `saturation` | Airwindows Consolidated (VST3/AU) | MIT | Win, macOS, Linux | 4x Oversampled `tanh` |
-| `imager` | Built-in Python (`scipy` M/S) | BSD | All | Native |
-| `limiter` | LSP Limiter Stereo (VST3) | LGPL | Win, Linux | Built-in 4x True-Peak Limiter |
+| `pre_stage` | Built-in Python (`scipy`) | BSD | All | Native `butterworth_dc_hpf.v2` |
+| `eq` | **FreeEQ8** (`FreeEQ8.vst3`) / ZL Equalizer | GPL-3.0 / AGPL-3.0 | Win, macOS, Linux | `rbj_biquad_composite_linphase_fir.v2` |
+| `bus_comp` | **Versatile Compressor** (`Versatile Compressor.vst3`) | Open-Source JUCE | Win, macOS, Linux | `linked_decoupled_softknee_comp.v2` |
+| `saturation` | Airwindows Consolidated (VST3/AU) | MIT | Win, macOS, Linux | Kaiser-oversampled `oversampled_waveshaper_dyn_dcblock.v2` |
+| `imager` | Built-in Python (`scipy` M/S) | BSD | All | Native `zero_phase_lr4_ms_imager.v2` |
+| `limiter` | LSP Limiter Stereo (VST3) | LGPL | Win, Linux | Built-in Kaiser-oversampled `oversampled_lookahead_tp_limiter.v2` |
 
 ## Verified VST3 Parameter Mappings (`config/plugins_registry.json`)
 
@@ -32,15 +32,12 @@
 - Parallel `mix < 1.0` is blended in `VST3Adapter` since `Versatile Compressor.vst3` has no native wet/dry parameter.
 
 ## Verifying Exact VST3 Parameter Keys
-Run this once per installed VST3 to print its exact parameter keys:
 ```bash
 mastercli inspect-vst3 "/path/to/Plugin.vst3"
-```
-Copy the verified keys into `config/plugins_registry.json`, then run:
-```bash
 mastercli test-plugins "/path/to/Plugin.vst3"
 ```
-End-to-end VST3 rendering verification is covered by `tests/test_vst3_integration.py` using the 5-second stereo fixture `tests/fixtures/test_mix_5s.wav`.
+End-to-end VST3 rendering verification is covered by `tests/test_vst3_integration.py` using `tests/fixtures/test_mix_5s.wav`.
 
-## DSP upgrade & Crash Recovery
-The final limiter uses built-in DSP for explicit loudness and ceiling control. Dynamic EQ and non-default upgraded compressor controls use built-in DSP. `StageEngineInfo` (`qc_delta.v1`) distinguishes `fallback_type` values: `"init_error"` (plugin load/init failure), `"python_exception"` (in-process parameter/runtime/NaN/shape error retried immediately with built-in DSP), and `"native_crash"` (OS-level worker crash such as `SIGSEGV` / `0xC0000005` detected by `MainWindow` and automatically retried once with `--no-vst3 --vst3-crash-recovered`). Verified mappings are locked for `FreeEQ8.vst3` and `Versatile Compressor.vst3`; parameter maps for `Airwindows Consolidated.vst3` and `LSP Limiter Stereo.vst3` remain optional/unmapped and cleanly use built-in DSP.
+## Built-In DSP Parity, Provenance & Crash Recovery
+- The final `limiter`, dynamic EQ bands (`dynamic_db != 0`), `auto_gain`, and non-default upgraded compressor controls (`detector="rms"`, custom `knee_db` / `sc_hpf_hz` / `max_gr_db`) automatically route to the validated built-in `float64` DSP engine.
+- `StageEngineInfo` (`qc_delta.v1` and `passport.v1`) records exact per-stage engine provenance (`requested_engine`, `effective_engine`, `plugin_name`, `fallback_used`, and `fallback_type`: `"none" | "init_error" | "python_exception" | "native_crash"`), while `MasteringPassport.engine_versions.dsp_algorithm_versions` records exact built-in algorithm versions.
