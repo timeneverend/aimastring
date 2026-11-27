@@ -41,3 +41,6 @@ Copy the verified keys into `config/plugins_registry.json`, then run:
 mastercli test-plugins "/path/to/Plugin.vst3"
 ```
 End-to-end VST3 rendering verification is covered by `tests/test_vst3_integration.py` using the 5-second stereo fixture `tests/fixtures/test_mix_5s.wav`.
+
+## DSP upgrade
+The final limiter uses built-in DSP for explicit loudness and ceiling control. Dynamic EQ and non-default upgraded compressor controls use built-in DSP. A VST3 parameter mismatch raises an error and the engine retries that stage with built-in DSP, reporting the fallback. Native plugin tests remain required.

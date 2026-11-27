@@ -13,6 +13,7 @@ from mastercli.dsp.processors import (
     SaturationProcessor,
 )
 from mastercli.plugins.base import BaseProcessor
+from mastercli.dsp.effects import EFFECTS
 from mastercli.plugins.vst3_adapter import VST3Adapter
 from mastercli.schemas.recipe import ChainModule
 from mastercli.schemas.compat import dump_model
@@ -45,6 +46,8 @@ def _build_builtin(mod: ChainModule) -> BaseProcessor:
         return ImagerProcessor(mod.params)
     if mod.module == "limiter":
         return LimiterProcessor(mod.params)
+    if mod.module in EFFECTS:
+        return EFFECTS[mod.module](mod.params)
     raise ValueError(f"Unsupported module: {mod.module}")
 
 
@@ -81,6 +84,9 @@ def build_processor_for_module(
     prefer_vst3: bool = True,
 ) -> BaseProcessor:
     """Resolve a recipe module to an installed open-source VST3 or built-in Python fallback."""
+    # Use built-in for capabilities not represented in verified legacy mappings.
+    if mod.module == "limiter" or (mod.module == "eq" and (mod.params.auto_gain or any(b.dynamic_db for b in mod.params.bands))) or (mod.module == "bus_comp" and (mod.params.detector != "peak" or mod.params.auto_gain or mod.params.max_gr_db != 6 or mod.params.knee_db != 4 or mod.params.sc_hpf_hz != 100)):
+        return _build_builtin(mod)
     if not prefer_vst3 or not registry_path.exists():
         return _build_builtin(mod)
 

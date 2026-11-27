@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -33,6 +34,8 @@ def _extract_json_block(raw_text: str) -> str:
 
 
 def _clamp(value: float, lo: float, hi: float, label: str, warnings: list[str]) -> float:
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite parameter: {label}")
     if value < lo:
         warnings.append(f"Clamped {label}: {value} -> {lo}")
         return lo
@@ -77,6 +80,8 @@ def sanitize_recipe_text(raw_text: str, strict: bool = False) -> SanitizeResult:
         warnings.append("Moved limiter to the end of the chain so no processor runs after true-peak limiting.")
 
     recipe.chain = non_limiters + limiters
+    if len(recipe.chain) > 24:
+        raise ValueError("Recipe exceeds 24 processing stages")
 
     # Clamp parameters to safe mastering ranges
     for idx, mod in enumerate(recipe.chain):
@@ -93,6 +98,12 @@ def sanitize_recipe_text(raw_text: str, strict: bool = False) -> SanitizeResult:
                 band.freq_hz = _clamp(band.freq_hz, 20.0, 20000.0, f"{prefix}.bands[{b_idx}].freq_hz", warnings)
                 band.gain_db = _clamp(band.gain_db, -12.0, 12.0, f"{prefix}.bands[{b_idx}].gain_db", warnings)
                 band.q = _clamp(band.q, 0.2, 12.0, f"{prefix}.bands[{b_idx}].q", warnings)
+                band.dynamic_db = _clamp(band.dynamic_db, -6, 6, f"{prefix}.dynamic_db", warnings)
+                band.dynamic_threshold_db = _clamp(band.dynamic_threshold_db, -70, 0, f"{prefix}.dynamic_threshold_db", warnings)
+                band.dynamic_attack_ms = _clamp(band.dynamic_attack_ms, .1, 150, f"{prefix}.dynamic_attack_ms", warnings)
+                band.dynamic_release_ms = _clamp(band.dynamic_release_ms, 5, 1000, f"{prefix}.dynamic_release_ms", warnings)
+                if band.dynamic_db and (p.phase_mode != "minimum" or band.type != "bell"):
+                    raise ValueError("Dynamic EQ requires a minimum-phase bell band")
         elif mod.module == "bus_comp":
             p.threshold_db = _clamp(p.threshold_db, -36.0, 0.0, f"{prefix}.threshold_db", warnings)
             p.ratio = _clamp(p.ratio, 1.0, 8.0, f"{prefix}.ratio", warnings)
@@ -100,6 +111,9 @@ def sanitize_recipe_text(raw_text: str, strict: bool = False) -> SanitizeResult:
             p.release_ms = _clamp(p.release_ms, 10.0, 1000.0, f"{prefix}.release_ms", warnings)
             p.makeup_db = _clamp(p.makeup_db, -6.0, 12.0, f"{prefix}.makeup_db", warnings)
             p.mix = _clamp(p.mix, 0.0, 1.0, f"{prefix}.mix", warnings)
+            p.knee_db = _clamp(p.knee_db, 0, 12, f"{prefix}.knee_db", warnings)
+            p.sc_hpf_hz = _clamp(p.sc_hpf_hz, 0, 500, f"{prefix}.sc_hpf_hz", warnings)
+            p.max_gr_db = _clamp(p.max_gr_db, 0, 12, f"{prefix}.max_gr_db", warnings)
         elif mod.module == "saturation":
             p.drive_db = _clamp(p.drive_db, 0.0, 12.0, f"{prefix}.drive_db", warnings)
             p.mix = _clamp(p.mix, 0.0, 1.0, f"{prefix}.mix", warnings)
@@ -107,12 +121,22 @@ def sanitize_recipe_text(raw_text: str, strict: bool = False) -> SanitizeResult:
             p.mono_below_hz = _clamp(p.mono_below_hz, 60.0, 250.0, f"{prefix}.mono_below_hz", warnings)
             p.mid_width = _clamp(p.mid_width, 0.5, 1.5, f"{prefix}.mid_width", warnings)
             p.high_width = _clamp(p.high_width, 0.5, 1.5, f"{prefix}.high_width", warnings)
+            p.low_width = _clamp(p.low_width, 0, 1.5, f"{prefix}.low_width", warnings)
+            p.high_crossover_hz = _clamp(p.high_crossover_hz, 500, 10000, f"{prefix}.high_crossover_hz", warnings)
         elif mod.module == "limiter":
             p.target_lufs = _clamp(p.target_lufs, -24.0, -6.0, f"{prefix}.target_lufs", warnings)
             p.ceiling_dbtp = _clamp(p.ceiling_dbtp, -3.0, -0.1, f"{prefix}.ceiling_dbtp", warnings)
             p.lookahead_ms = _clamp(p.lookahead_ms, 0.5, 10.0, f"{prefix}.lookahead_ms", warnings)
             p.release_ms = _clamp(p.release_ms, 10.0, 500.0, f"{prefix}.release_ms", warnings)
 
+            p.max_gr_db = _clamp(p.max_gr_db, 0, 12, f"{prefix}.max_gr_db", warnings)
+        elif mod.module == "resonance" and p.low_hz >= p.high_hz:
+            raise ValueError("Resonance frequency range must be increasing")
+
+    if not 8000 <= recipe.export.sample_rate_hz <= 192000:
+        raise ValueError("Unsupported export sample rate")
+    recipe.export.fade_in_ms = _clamp(recipe.export.fade_in_ms, 0, 10000, "export.fade_in_ms", warnings)
+    recipe.export.fade_out_ms = _clamp(recipe.export.fade_out_ms, 0, 10000, "export.fade_out_ms", warnings)
     if strict and warnings:
         raise ValueError("Strict mode rejected recipe due to guardrail warnings:\n- " + "\n- ".join(warnings))
 

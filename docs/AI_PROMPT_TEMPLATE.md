@@ -31,3 +31,6 @@ RECIPE.V1 SKELETON (copy this structure and tune values):
 INPUT ANALYSIS:
 <analysis.v1 JSON>
 ```
+
+## DSP upgrade
+The generated prompt appends the authoritative recipe schema after the analysis. Optional effects must be justified by measured evidence. The original copy/paste workflow is unchanged.

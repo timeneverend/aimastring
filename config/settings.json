@@ -1,5 +1,5 @@
 {
-  "ffmpeg_path": "C:/Users/sokngyo/AppData/Local/Microsoft/WinGet/Packages/Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe/ffmpeg-9.1-full_build/bin/ffmpeg.exe",
+  "ffmpeg_path": "",
   "output_dir": "outputs",
   "default_target_lufs": -14.0,
   "default_ceiling_dbtp": -1.0,

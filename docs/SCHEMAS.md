@@ -20,3 +20,6 @@ Ordered `chain` of modules (`pre_stage`, `eq`, `bus_comp`, `saturation`, `imager
 
 ## 3. `qc_delta.v1` (Post-Master Pass 2 Feedback)
 Compact summary comparing `target_lufs` vs `actual_lufs`, `ceiling_dbtp` vs `actual_true_peak_dbtp`, `lra_lu`, optional `codec_check` (`status`, `aac_256k_dbtp`, `mp3_320k_dbtp`, `aac_status`, `mp3_status`, `threshold_dbtp`, `message`), and `status` (`PASS`, `WARN`, `FAIL`).
+
+## Backward-compatible recipe.v1 extensions
+Optional modules: deesser, clipper, multiband, resonance, transient, upward_comp, exciter, low_end, spectral_balance, dynamic_stereo. EQ supports dynamic bell parameters in minimum-phase mode. See `schemas/effects.py` and the generated Pydantic schema for fields and bounds. Unknown keys/nonfinite values are rejected.

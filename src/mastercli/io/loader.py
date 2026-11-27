@@ -45,11 +45,13 @@ def load_audio(path: str | Path) -> LoadedAudio:
         if data.ndim == 1:
             data = data[:, None]
 
+    if not len(data) or not np.isfinite(data).all() or not 8000 <= sr <= 192000:
+        raise ValueError("Audio must be nonempty, finite and 8–192 kHz")
     orig_channels = data.shape[1]
     if orig_channels == 1:
         data = np.repeat(data, 2, axis=1)
     elif orig_channels > 2:
-        data = data[:, :2]
+        raise ValueError("Multichannel input is not supported; provide a stereo mix")
 
     return LoadedAudio(
         data=np.ascontiguousarray(data, dtype=np.float64),

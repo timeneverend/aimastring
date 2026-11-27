@@ -15,7 +15,7 @@ except ImportError:
 
 class StrictModel(BaseModel):
     if PYDANTIC_V2:
-        model_config = ConfigDict(extra="forbid")
+        model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     else:
         class Config:
             extra = "forbid"

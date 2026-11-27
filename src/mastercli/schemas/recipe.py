@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Annotated, Literal, Optional, Union
 from pydantic import Field
 from mastercli.schemas.compat import StrictModel
+from mastercli.schemas.effects import (DeesserModule, ClipperModule, MultibandModule, ResonanceModule, TransientModule, UpwardModule, ExciterModule, LowEndModule, SpectralBalanceModule, DynamicStereoModule)
 
 
 class PreStageParams(StrictModel):
@@ -19,11 +20,15 @@ class EqBand(StrictModel):
     gain_db: float = 0.0
     q: float = 1.0
     dynamic_db: float = 0.0
+    dynamic_threshold_db: float = -30.0
+    dynamic_attack_ms: float = 10.0
+    dynamic_release_ms: float = 100.0
 
 
 class EqParams(StrictModel):
     phase_mode: Literal["minimum", "linear"] = "minimum"
     bands: list[EqBand] = Field(default_factory=list)
+    auto_gain: bool = False
 
 
 class BusCompParams(StrictModel):
@@ -35,13 +40,17 @@ class BusCompParams(StrictModel):
     sc_hpf_hz: float = 100.0
     makeup_db: float = 0.0
     mix: float = 1.0
+    detector: Literal["peak", "rms"] = "peak"
+    max_gr_db: float = 6.0
+    auto_gain: bool = False
 
 
 class SaturationParams(StrictModel):
     mode: Literal["tape", "tube", "soft_clip"] = "tape"
     drive_db: float = 1.5
     mix: float = 0.25
-    oversample: Literal[2, 4] = 4
+    oversample: Literal[2, 4, 8] = 4
+    auto_gain: bool = False
 
 
 class ImagerParams(StrictModel):
@@ -49,6 +58,8 @@ class ImagerParams(StrictModel):
     mid_width: float = 1.0
     high_width: float = 1.05
     high_crossover_hz: float = 2000.0
+    low_width: float = 0.0
+    protect_mono: bool = False
 
 
 class LimiterParams(StrictModel):
@@ -57,6 +68,7 @@ class LimiterParams(StrictModel):
     lookahead_ms: float = 2.0
     release_ms: float = 80.0
     oversample: Literal[4, 8] = 4
+    max_gr_db: float = 6.0
 
 
 class PreStageModule(StrictModel):
@@ -103,6 +115,7 @@ ChainModule = Annotated[
         SaturationModule,
         ImagerModule,
         LimiterModule,
+        DeesserModule, ClipperModule, MultibandModule, ResonanceModule, TransientModule, UpwardModule, ExciterModule, LowEndModule, SpectralBalanceModule, DynamicStereoModule,
     ],
     Field(discriminator="module"),
 ]

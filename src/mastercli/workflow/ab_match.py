@@ -26,6 +26,9 @@ def export_loudness_matched_dry(
     """Scale the dry input mix to target_lufs and write a companion WAV for fair A/B comparison."""
     loaded = load_audio(input_wav)
     metrics = measure_lufs_and_true_peak(loaded.data, loaded.sample_rate)
+    if Path(master_output_wav).exists():
+        master = load_audio(master_output_wav)
+        target_lufs = measure_lufs_and_true_peak(master.data, master.sample_rate)["integrated_lufs"]
     measured_lufs = metrics["integrated_lufs"]
 
     if measured_lufs <= -69.5:
@@ -35,6 +38,10 @@ def export_loudness_matched_dry(
 
     gain_lin = float(10.0 ** (gain_db / 20.0))
     matched = loaded.data * gain_lin
+    # Avoid destructive clipping; dry-only export cannot always achieve equal loudness.
+    peak = float(np.max(np.abs(matched)))
+    if peak > .99:
+        matched *= .99 / peak
 
     settings = export_settings or ExportSettings(
         format="wav",
@@ -45,4 +52,4 @@ def export_loudness_matched_dry(
         fade_out_ms=0.0,
     )
     out_path = dry_matched_output_path(master_output_wav)
-    return export_audio(matched, loaded.sample_rate, out_path, settings)
+    return export_audio(matched, loaded.sample_rate, out_path, settings, ceiling_dbtp=-0.1)

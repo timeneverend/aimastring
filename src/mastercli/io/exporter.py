@@ -8,6 +8,7 @@ from scipy.io import wavfile
 from scipy.signal import resample_poly
 
 from mastercli.schemas.recipe import ExportSettings
+from mastercli.metering.precision import true_peak_linear
 
 try:
     import soundfile as sf
@@ -48,7 +49,7 @@ def _apply_tpdf_dither_16bit(audio: np.ndarray) -> np.ndarray:
     return np.clip(audio + noise, -1.0, 1.0)
 
 
-def export_audio(audio: np.ndarray, src_sr: int, out_path: str | Path, settings: ExportSettings) -> Path:
+def export_audio(audio: np.ndarray, src_sr: int, out_path: str | Path, settings: ExportSettings, *, ceiling_dbtp: float | None = None) -> Path:
     """Apply fades, optional SRC, optional 16-bit TPDF dither, and write lossless audio."""
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -56,11 +57,23 @@ def export_audio(audio: np.ndarray, src_sr: int, out_path: str | Path, settings:
     processed = _resample(audio, src_sr, settings.sample_rate_hz)
     processed = _apply_fades(processed, settings.sample_rate_hz, settings.fade_in_ms, settings.fade_out_ms)
 
+    if not np.isfinite(processed).all():
+        raise ValueError("Non-finite export audio")
+    if ceiling_dbtp is not None:
+        ceiling = 10**(ceiling_dbtp/20)
+        peak = true_peak_linear(processed)
+        if peak > ceiling * .999:
+            processed *= ceiling * .999 / peak
+    elif np.max(np.abs(processed)) > 1.0:
+        raise ValueError("Export would clip; attenuate first")
     if settings.bit_depth == 16 and settings.dither == "tpdf":
         processed = _apply_tpdf_dither_16bit(processed)
 
-    processed = np.clip(processed, -1.0, 1.0)
+    if np.max(np.abs(processed)) > 1.0:
+        raise ValueError("Export would clip")
 
+    if p.suffix.lower() not in (".wav", ".flac", ".aiff", ".aif"):
+        raise ValueError("Unsupported export file extension")
     if sf is not None:
         ext = p.suffix.lower()
         if ext == ".flac":

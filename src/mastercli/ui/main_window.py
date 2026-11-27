@@ -349,13 +349,17 @@ class MainWindow(QMainWindow):
         self.btn_process.setEnabled(False)
 
         self.process = QProcess(self)
+        pending = bytearray()
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
 
         def handle_stdout() -> None:
             if not self.process:
                 return
-            data = bytes(self.process.readAllStandardOutput()).decode("utf-8", errors="replace")
-            for line in data.splitlines():
+            pending.extend(bytes(self.process.readAllStandardOutput()))
+            while b"\n" in pending:
+                end = pending.index(b"\n")
+                line = bytes(pending[:end]).decode("utf-8", errors="replace")
+                del pending[:end + 1]
                 line = line.strip()
                 if not line.startswith("{"):
                     continue
@@ -374,6 +378,7 @@ class MainWindow(QMainWindow):
                     self.error_bar.setVisible(True)
 
         def handle_finished() -> None:
+            handle_stdout()
             self.progress.setVisible(False)
             self.output_path_edit.setVisible(True)
             self._update_button_states()
@@ -401,7 +406,8 @@ class MainWindow(QMainWindow):
         if not self.current_recipe:
             return
         wav = self.wav_input.text().strip()
-        tmp = Path(tempfile.gettempdir()) / "ai_master_studio_active_recipe.json"
+        with tempfile.NamedTemporaryFile(prefix="ai_master_recipe_", suffix=".json", delete=False) as handle:
+            tmp = Path(handle.name)
         tmp.write_text(json.dumps(dump_model(self.current_recipe.recipe), indent=2), encoding="utf-8")
 
         def on_done(msg: dict) -> None:
@@ -417,6 +423,7 @@ class MainWindow(QMainWindow):
         if self.chk_export_plots.isChecked():
             worker_args.append("--plots")
         self._start_worker(worker_args, on_done)
+        self.process.finished.connect(lambda *_: tmp.unlink(missing_ok=True))
 
     def _update_codec_check_banner(self, codec_check: dict | None) -> None:
         text, status = format_codec_check_banner(codec_check)

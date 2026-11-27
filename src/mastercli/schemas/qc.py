@@ -30,3 +30,6 @@ class QcReport(StrictModel):
     codec_check: Optional[CodecCheckResult] = None
     warnings: list[str] = Field(default_factory=list)
     output_file: str = ""
+    stage_measurements: list[dict] = Field(default_factory=list)
+    source_measurements: dict[str, float] = Field(default_factory=dict)
+    effective_recipe: Optional[dict] = None

@@ -20,88 +20,7 @@ from mastercli.schemas.qc import QcReport
 from mastercli.schemas.compat import dump_model
 
 
-def _k_weight(audio: np.ndarray, sr: int) -> np.ndarray:
-    """ITU-R BS.1770 K-weighting approximation (high-shelf + 38 Hz HPF)."""
-    # Stage 1: +4 dB high-shelf above ~1500 Hz via bilinear design
-    # Stage 2: 2nd-order Butterworth HPF at 38 Hz
-    sos_hp = butter(2, 38.0 / (0.5 * sr), btype="highpass", output="sos")
-    y = sosfilt(sos_hp, audio, axis=0)
-    # Mild upper-mid/high presence shelf (~1.5 kHz, +3.5 dB)
-    w0 = 2.0 * np.pi * 1500.0 / sr
-    A = 10.0 ** (3.5 / 40.0)
-    alpha = np.sin(w0) / (2.0 * 0.707)
-    cos_w = np.cos(w0)
-    b0 = A * ((A + 1) + (A - 1) * cos_w + 2 * np.sqrt(A) * alpha)
-    b1 = -2 * A * ((A - 1) + (A + 1) * cos_w)
-    b2 = A * ((A + 1) + (A - 1) * cos_w - 2 * np.sqrt(A) * alpha)
-    a0 = (A + 1) - (A - 1) * cos_w + 2 * np.sqrt(A) * alpha
-    a1 = 2 * ((A - 1) - (A + 1) * cos_w)
-    a2 = (A + 1) - (A - 1) * cos_w - 2 * np.sqrt(A) * alpha
-    b = np.array([b0, b1, b2]) / a0
-    a = np.array([1.0, a1 / a0, a2 / a0])
-    return lfilter(b, a, y, axis=0)
-
-
-def measure_lufs_and_true_peak(audio: np.ndarray, sr: int) -> dict[str, float]:
-    """Compute Integrated/Short-Term/Momentary LUFS, LRA, Sample Peak, and 4x FIR True Peak."""
-    eps = 1e-12
-    sample_peak = float(np.max(np.abs(audio)))
-    sample_peak_dbfs = 20.0 * np.log10(max(sample_peak, eps))
-
-    # 4x FIR oversampled True Peak (dBTP)
-    up = resample_poly(audio, 4, 1, axis=0)
-    true_peak = float(np.max(np.abs(up)))
-    true_peak_dbtp = 20.0 * np.log10(max(true_peak, eps))
-
-    kw = _k_weight(audio, sr)
-    block_400ms = max(1, int(0.4 * sr))
-    step_100ms = max(1, int(0.1 * sr))
-    n = kw.shape[0]
-
-    block_lufs: list[float] = []
-    for start in range(0, max(1, n - block_400ms + 1), step_100ms):
-        seg = kw[start : start + block_400ms]
-        power = float(np.mean(seg[:, 0] ** 2) + np.mean(seg[:, 1] ** 2))
-        lufs = -0.691 + 10.0 * np.log10(max(power, eps))
-        block_lufs.append(lufs)
-
-    arr = np.array(block_lufs, dtype=np.float64)
-    momentary_max = float(np.max(arr))
-
-    # Gated integrated loudness (ITU-R BS.1770 absolute -70, relative -10)
-    above_abs = arr[arr > -70.0]
-    if above_abs.size == 0:
-        integrated = -70.0
-    else:
-        rel_thresh = float(np.mean(above_abs)) - 10.0
-        gated = above_abs[above_abs > rel_thresh]
-        integrated = float(np.mean(gated)) if gated.size > 0 else float(np.mean(above_abs))
-
-    # 3-second short-term windows
-    win_3s = max(1, int(3.0 * sr))
-    st_vals: list[float] = []
-    for start in range(0, max(1, n - win_3s + 1), max(1, int(0.5 * sr))):
-        seg = kw[start : start + win_3s]
-        power = float(np.mean(seg[:, 0] ** 2) + np.mean(seg[:, 1] ** 2))
-        st_vals.append(-0.691 + 10.0 * np.log10(max(power, eps)))
-    st_arr = np.array(st_vals, dtype=np.float64)
-    short_term_max = float(np.max(st_arr))
-    valid_st = st_arr[st_arr > -70.0]
-    lra = float(np.percentile(valid_st, 95) - np.percentile(valid_st, 10)) if valid_st.size >= 2 else 0.0
-
-    rms = float(np.sqrt(np.mean(audio ** 2)))
-    rms_db = 20.0 * np.log10(max(rms, eps))
-    crest = sample_peak_dbfs - rms_db
-
-    return {
-        "integrated_lufs": round(integrated, 2),
-        "short_term_max_lufs": round(short_term_max, 2),
-        "momentary_max_lufs": round(momentary_max, 2),
-        "lra_lu": round(max(0.0, lra), 2),
-        "sample_peak_dbfs": round(sample_peak_dbfs, 2),
-        "true_peak_dbtp": round(true_peak_dbtp, 2),
-        "crest_factor_db": round(max(0.0, crest), 2),
-    }
+from mastercli.metering.precision import k_weight as _k_weight, measure_lufs_and_true_peak
 
 
 def _stereo_metrics(audio: np.ndarray, sr: int) -> StereoMetrics:
@@ -347,12 +266,14 @@ def build_ai_prompt(report: AnalysisReport) -> str:
         if report.target_context.reference_delta_db
         else ""
     )
+    from mastercli.schemas.recipe import MasteringRecipe
+    capability_schema = json.dumps(MasteringRecipe.model_json_schema(), separators=(",", ":"))
     return (
         "You are a senior mastering engineer. Analyze the `analysis.v1` JSON below and return ONLY "
         "a valid `recipe.v1` JSON object (no commentary outside the JSON block).\n\n"
         "Rules:\n"
-        "- Strict schema (`extra=\"forbid\"`): use ONLY the exact keys shown in the skeleton below.\n"
-        "- Allowed module names: pre_stage, eq, bus_comp, saturation, imager, limiter.\n"
+        "- Strict schema (`extra=\"forbid\"`): use ONLY keys supported by the authoritative schema; the skeleton is a minimal example.\n"
+        "- Allowed module names: pre_stage, eq, bus_comp, saturation, imager, limiter, deesser, clipper, multiband, resonance, transient, upward_comp, exciter, low_end, spectral_balance, dynamic_stereo.\n"
         "- Set `bypass: true` for any stage the song does not need.\n"
         "- Place `limiter` last with `bypass: false` and `ceiling_dbtp <= -1.0`.\n"
         "- Respect safe mastering bounds: EQ gain [-12, +12] dB (max 6 bands), comp ratio [1.0, 8.0], "
@@ -365,13 +286,20 @@ def build_ai_prompt(report: AnalysisReport) -> str:
         "- eq.params.bands[].channel: \"stereo\" | \"mid\" | \"side\"\n"
         "- eq.params.bands[].type: \"bell\" | \"low_shelf\" | \"high_shelf\" | \"low_cut\" | \"high_cut\"\n"
         "- saturation.params.mode: \"tape\" | \"tube\" | \"soft_clip\"\n"
-        "- saturation.params.oversample: 2 | 4\n"
+        "- saturation.params.oversample: 2 | 4 | 8\n"
         "- limiter.params.oversample: 4 | 8\n"
-        "- export.format: \"wav\" | \"flac\" | \"aiff\" | \"mp3\" | \"aac\"\n"
+        "- export.format: \"wav\" | \"flac\" (legacy schema also lists aiff, mp3, aac; do not request them)\n"
         "- export.bit_depth: 16 | 24 | 32\n"
         "- export.dither: \"none\" | \"tpdf\"\n\n"
         f"RECIPE.V1 SKELETON (copy this structure and tune values):\n```json\n{skeleton}\n```\n\n"
-        f"INPUT ANALYSIS:\n```json\n{payload}\n```"
+        f"INPUT ANALYSIS:\n```json\n{payload}\n```\n\n"
+        "OPTIONAL PROCESSORS: deesser, clipper, multiband, resonance, transient, upward_comp, exciter, low_end, spectral_balance, dynamic_stereo. "
+        "Dynamic EQ uses dynamic_db on minimum-phase bell bands only. "
+        "Use only justified effects; do not treat a genre as evidence. Bypass unnecessary stages. "
+        "Never force loudness at the expense of dynamics; the final limiter may return a quieter result. "
+        "Use WAV or FLAC for delivery; other formats are not guaranteed. Optional VST3 availability is not guaranteed. "
+        "Explain choices in rationale, and use the complete authoritative schema below for extra optional keys.\n"
+        f"FULL RECIPE SCHEMA:\n{capability_schema}"
     )
 
 

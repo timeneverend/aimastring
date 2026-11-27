@@ -16,3 +16,9 @@ All notable changes to AI Master Studio are documented in this file.
 - Phase 4 reference-track spectral matching (`workflow/ref_match.py`): computes loudness-invariant 8-band `ref - mix` spectral delta into `target_context.reference_delta_db` via `analyze --ref <ref.wav>` (CLI & worker) and an optional Reference WAV picker in Row 1 of the UI, with tests (`tests/test_ref_match.py`).
 - Phase 4 static QC plots (`workflow/plots.py`): exports dark-theme `spectrum_compare.png`, `lufs_timeline.png`, and `goniometer.png` into the session output folder via `--plots` (CLI/worker) or the Row 4 `Export QC Plots` checkbox in the UI, with `matplotlib` added under `[project.optional-dependencies].plots` in `pyproject.toml` and tests (`tests/test_plots.py`).
 - Phase 4 batch/album mastering & release metadata (`mastercli batch <folder/>`, `workflow/batch.py`, `workflow/metadata.py`, `schemas/album.py`): supports `album.yaml` manifests for sequenced loudness alignment, head/tail fades, WAV-BWF (`bext`) + ID3v2 / FLAC Vorbis ISRC metadata embedding via `mutagen`, CD-Text `.cue` sheet generation, and `album_qc_summary.json`, with tests (`tests/test_batch.py`).
+
+## [Unreleased] — DSP upgrade candidate
+- Added precision loudness metering and upgraded core processors.
+- Added optional de-esser, clipper, multiband compressor, resonance suppression, transient shaper, upward compressor, exciter, coordinated low-end control, spectral balancing and dynamic stereo.
+- Added stage reports, explicit VST3 fallback and post-resampling peak protection.
+- Full repository, GUI and native VST3 validation pending.

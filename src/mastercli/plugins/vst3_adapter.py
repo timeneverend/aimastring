@@ -35,8 +35,9 @@ class VST3Adapter:
         plugin.reset()
         available = set(plugin.parameters.keys())
         for key, val in self.vst_params.items():
-            if key in available:
-                setattr(plugin, key, val)
+            if key not in available:
+                raise ValueError(f"Unsupported VST3 parameter: {key}")
+            setattr(plugin, key, val)
 
         # pedalboard expects (channels, samples) float32
         buf = np.ascontiguousarray(audio.T, dtype=np.float32)

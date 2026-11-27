@@ -64,7 +64,9 @@ class TestAbMatch(unittest.TestCase):
             self.assertTrue(expected_dry.exists())
             loaded = load_audio(expected_dry)
             metrics = measure_lufs_and_true_peak(loaded.data, loaded.sample_rate)
-            self.assertLess(abs(metrics["integrated_lufs"] - (-14.0)), 0.6)
+            master = load_audio(out_wav)
+            actual = measure_lufs_and_true_peak(master.data, master.sample_rate)["integrated_lufs"]
+            self.assertLess(abs(metrics["integrated_lufs"] - actual), 0.6)
 
     def test_worker_cli_export_dry_ab_flag(self) -> None:
         with tempfile.TemporaryDirectory() as td:

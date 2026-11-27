@@ -16,3 +16,6 @@ Last Updated: 2026-11-26
 
 ## Next Up
 - All planned Phase 1–4 milestones are complete.
+
+## DSP upgrade candidate (2026-11-27)
+- [ ] Apply candidate and run full repository tests. New precision metering, upgraded six processors, ten optional modules, recipe integration and stage reports are included. Native plugin and GUI validation pending.
