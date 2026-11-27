@@ -42,5 +42,5 @@ mastercli test-plugins "/path/to/Plugin.vst3"
 ```
 End-to-end VST3 rendering verification is covered by `tests/test_vst3_integration.py` using the 5-second stereo fixture `tests/fixtures/test_mix_5s.wav`.
 
-## DSP upgrade
-The final limiter uses built-in DSP for explicit loudness and ceiling control. Dynamic EQ and non-default upgraded compressor controls use built-in DSP. A VST3 parameter mismatch raises an error and the engine retries that stage with built-in DSP, reporting the fallback. Native plugin tests remain required.
+## DSP upgrade & Crash Recovery
+The final limiter uses built-in DSP for explicit loudness and ceiling control. Dynamic EQ and non-default upgraded compressor controls use built-in DSP. `StageEngineInfo` (`qc_delta.v1`) distinguishes `fallback_type` values: `"init_error"` (plugin load/init failure), `"python_exception"` (in-process parameter/runtime/NaN/shape error retried immediately with built-in DSP), and `"native_crash"` (OS-level worker crash such as `SIGSEGV` / `0xC0000005` detected by `MainWindow` and automatically retried once with `--no-vst3 --vst3-crash-recovered`). Verified mappings are locked for `FreeEQ8.vst3` and `Versatile Compressor.vst3`; parameter maps for `Airwindows Consolidated.vst3` and `LSP Limiter Stereo.vst3` remain optional/unmapped and cleanly use built-in DSP.

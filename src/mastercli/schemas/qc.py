@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any, Literal, Optional
 from pydantic import Field
 from mastercli.schemas.compat import StrictModel
+from mastercli.schemas.intelligence import SectionQcSummary
 
 
 class CodecCheckResult(StrictModel):
@@ -51,6 +52,8 @@ class OptimizationSummary(StrictModel):
     transparent_limit_reached: bool = False
     true_peak_safe: bool = True
     codec_safe: bool = True
+    codec_verified: bool = False
+    codec_status: Literal["PASS", "WARN", "SKIPPED", "NOT_RUN"] = "NOT_RUN"
     iterations_run: int = 0
     max_iterations: int = 5
     selected_iteration: int = 1
@@ -121,6 +124,7 @@ class DynamicsAndArtifactsReport(StrictModel):
 
 class FinalVerificationReport(StrictModel):
     verified: bool = True
+    independently_reverified: bool = False
     all_finite: bool = True
     no_unexpected_clipping: bool = True
     requested_ceiling_dbtp: float = -1.0
@@ -133,7 +137,7 @@ class FinalVerificationReport(StrictModel):
     export_trim_applied_db: float = 0.0
     sample_rate_hz: int = 48000
     bit_depth: int = 24
-    codec_verification_status: Literal["PASS", "WARN", "SKIPPED"] = "SKIPPED"
+    codec_verification_status: Literal["PASS", "WARN", "SKIPPED", "NOT_RUN"] = "NOT_RUN"
 
 
 class StageEngineInfo(StrictModel):
@@ -144,6 +148,7 @@ class StageEngineInfo(StrictModel):
     plugin_name: Optional[str] = None
     plugin_path: Optional[str] = None
     fallback_used: bool = False
+    fallback_type: Literal["none", "python_exception", "native_crash", "init_error"] = "none"
     fallback_reason: Optional[str] = None
 
 
@@ -171,6 +176,7 @@ class QcReport(StrictModel):
     output_file: str = ""
     stage_measurements: list[dict] = Field(default_factory=list)
     source_measurements: dict[str, float] = Field(default_factory=dict)
+    source_fingerprint: Optional[dict[str, Any]] = None
     requested_recipe: Optional[dict] = None
     effective_recipe: Optional[dict] = None
     effective_parameters: dict[str, Any] = Field(default_factory=dict)
@@ -179,4 +185,5 @@ class QcReport(StrictModel):
     dynamics_and_artifacts: Optional[DynamicsAndArtifactsReport] = None
     final_verification: Optional[FinalVerificationReport] = None
     processing_engines: list[StageEngineInfo] = Field(default_factory=list)
+    section_qc: Optional[SectionQcSummary] = None
     unresolved_issues: list[str] = Field(default_factory=list)

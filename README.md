@@ -3,11 +3,11 @@
 100% local, offline Python + PySide6 song mastering application powered by a manual AI chat JSON loop—no LLM API keys, no paid plugin licenses, and no DRM.
 
 ## Workflow
-1. Load a `.wav` mix in the desktop UI (or CLI) and click **Analyze** -> generates `analysis.v1.json`.
-2. Click **Copy Json File** -> copies a ready-to-paste prompt + `analysis.v1` JSON + schema bounds to your clipboard.
+1. Load a `.wav` mix in the desktop UI (or CLI) and click **Analyze** -> generates `analysis.v1.json` (with 31-band RTA, L/R & M/S stereo spectra, musical section profiles, narrowband resonances, mastering feasibility, and processor selection guidance).
+2. Click **Copy Json File** -> copies a privacy-safe, ready-to-paste prompt + `analysis.v1` JSON + authoritative `recipe.v1` schema to your clipboard.
 3. Paste into any AI chat (ChatGPT, Claude, Gemini, or local LLM) -> receive a `recipe.v1` JSON.
 4. Click **Paste JSON** (or **Browse File**) -> inspect active/bypassed stages & guardrail warnings -> click **Process**.
-5. Receive a mastered `.wav` (automatically verified through closed-loop loudness, 3-stage True-Peak, dynamics, and AAC/MP3 codec peak optimization) + post-master **QC Report** (with **Copy QC Delta** for Pass 2 refinements).
+5. Receive a mastered `.wav` (automatically verified through closed-loop loudness, 3-stage True-Peak, dynamics, and AAC/MP3 codec peak optimization) + section-aware **QC Report** (with self-contained **Copy QC Delta for Pass 2** refinements).
 
 ## Quickstart
 ```bash

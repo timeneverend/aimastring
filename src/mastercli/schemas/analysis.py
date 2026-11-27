@@ -3,6 +3,17 @@ from __future__ import annotations
 from typing import Literal, Optional
 from pydantic import Field
 from mastercli.schemas.compat import StrictModel
+from mastercli.schemas.intelligence import (
+    LoudnessDistribution,
+    MasteringDiagnostic,
+    MasteringFeasibility,
+    MusicalSectionProfile,
+    ProcessorGuidanceItem,
+    ReferenceIntelligence,
+    SourceFingerprint,
+    SpectralIntelligence,
+    TransientAnalysis,
+)
 
 
 class FileInfo(StrictModel):
@@ -65,3 +76,12 @@ class AnalysisReport(StrictModel):
     spectrum_db_rel_mean: SpectrumBands
     diagnostics: DiagnosticsInfo
     target_context: TargetContext = Field(default_factory=TargetContext)
+    source_fingerprint: Optional[SourceFingerprint] = None
+    loudness_distribution: Optional[LoudnessDistribution] = None
+    transients: Optional[TransientAnalysis] = None
+    spectral_intelligence: Optional[SpectralIntelligence] = None
+    musical_sections: list[MusicalSectionProfile] = Field(default_factory=list)
+    mastering_diagnostics: list[MasteringDiagnostic] = Field(default_factory=list)
+    processor_guidance: list[ProcessorGuidanceItem] = Field(default_factory=list)
+    feasibility: Optional[MasteringFeasibility] = None
+    reference_intelligence: Optional[ReferenceIntelligence] = None

@@ -33,6 +33,16 @@ def _find_vst3(filename: str | None, search_paths: list[str]) -> Path | None:
     return None
 
 
+def classify_process_crash_code(exit_code: int) -> bool:
+    """Return True if an OS process exit code indicates an abnormal native crash (SIGSEGV/ABRT/NTSTATUS)."""
+    if exit_code < 0:
+        return True
+    # Windows unsigned NTSTATUS crash codes (e.g. 0xC0000005 Access Violation = 3221225477)
+    if exit_code >= 0x80000000 or exit_code in (134, 139, 255):
+        return True
+    return False
+
+
 def _tag_processor(
     proc: BaseProcessor,
     *,
@@ -40,6 +50,7 @@ def _tag_processor(
     plugin_name: str | None = None,
     plugin_path: Path | str | None = None,
     fallback_used: bool = False,
+    fallback_type: str = "none",
     fallback_reason: str | None = None,
 ) -> BaseProcessor:
     setattr(proc, "requested_engine", requested_engine)
@@ -47,6 +58,7 @@ def _tag_processor(
     if not isinstance(getattr(proc, "plugin_path", None), Path):
         setattr(proc, "plugin_path", Path(plugin_path) if plugin_path else None)
     setattr(proc, "fallback_used", fallback_used)
+    setattr(proc, "fallback_type", fallback_type)
     setattr(proc, "fallback_reason", fallback_reason)
     return proc
 
@@ -176,5 +188,6 @@ def build_processor_for_module(
             plugin_name=vst_path.name,
             plugin_path=str(vst_path),
             fallback_used=True,
+            fallback_type="init_error",
             fallback_reason=f"VST3 initialization failed ({exc}); used built-in DSP",
         )

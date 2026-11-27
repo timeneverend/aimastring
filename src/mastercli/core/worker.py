@@ -36,6 +36,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ms.add_argument("--plots", action="store_true")
     p_ms.add_argument("--no-optimize", action="store_true")
     p_ms.add_argument("--max-iterations", type=int, default=5)
+    p_ms.add_argument("--vst3-crash-recovered", action="store_true")
 
     args = parser.parse_args(argv)
 
@@ -80,6 +81,7 @@ def main(argv: list[str] | None = None) -> int:
                 export_plots=args.plots,
                 optimize=not args.no_optimize,
                 max_opt_iterations=args.max_iterations,
+                vst3_crash_recovered=args.vst3_crash_recovered,
             )
             result_payload = {
                 "event": "result",

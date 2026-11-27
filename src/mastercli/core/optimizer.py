@@ -5,6 +5,7 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
+import shutil
 import tempfile
 from typing import Any, Callable, Optional
 
@@ -16,8 +17,10 @@ from mastercli.guardrails.sanitizer import sanitize_recipe_text
 from mastercli.io.exporter import ExportVerification, export_audio_with_report
 from mastercli.io.loader import LoadedAudio, load_audio
 from mastercli.metering.analyzer import _spectrum_and_diagnostics, _stereo_metrics
-from mastercli.metering.precision import FLOOR, measure_lufs_and_true_peak
-from mastercli.plugins.registry import build_processor_for_module
+from mastercli.metering.cache import compute_source_fingerprint
+from mastercli.metering.precision import FLOOR, db as _lin_to_db, measure_lufs_and_true_peak, true_peak_linear
+from mastercli.metering.sections import detect_musical_sections, evaluate_section_qc
+from mastercli.plugins.registry import DEFAULT_REGISTRY_PATH, build_processor_for_module
 from mastercli.schemas.compat import dump_model
 from mastercli.schemas.qc import (
     AppliedCorrection,
@@ -71,11 +74,12 @@ def compute_transient_index_db(audio: np.ndarray, sr: int) -> float:
     if max_rms < 1e-6:
         return 0.0
 
-    active = slow_rms >= max(1e-5, 0.10 * max_rms)
+    # Strictly scale-invariant threshold relative to max_rms
+    active = slow_rms >= (0.05 * max_rms)
     if not np.any(active):
         return 0.0
 
-    crest_db = 20.0 * np.log10(np.maximum(fast_peak[active], 1e-12) / np.maximum(slow_rms[active], 1e-12))
+    crest_db = 20.0 * np.log10(np.maximum(fast_peak[active], 1e-15) / np.maximum(slow_rms[active], 1e-15))
     return round(float(max(0.0, np.percentile(crest_db, 95))), 2)
 
 
@@ -86,6 +90,7 @@ class _CandidateRecord:
     gain_offset_db: float
     effective_ceiling_dbtp: float
     limiter_stats: dict[str, Any]
+    limiter_gr_100hz: Optional[np.ndarray]
     after_limiter_loud: dict[str, float]
     export_ver: ExportVerification
     exported_loud: dict[str, float]
@@ -97,6 +102,10 @@ class _CandidateRecord:
     valid: bool
     score: float
     notes: list[str]
+
+
+def _public_limiter_stats(raw_stats: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in raw_stats.items() if not str(k).startswith("_")}
 
 
 def _evaluate_dynamics_and_artifacts(
@@ -145,7 +154,6 @@ def _evaluate_dynamics_and_artifacts(
     }
     max_spec_dev = round(max((abs(v) for v in band_deltas.values()), default=0.0), 2)
 
-    # 1. Limiter Gain Reduction indicator
     if lim_max_gr > max(6.0, max_gr_budget_db + 0.25) or (lim_p95_gr > 4.0 and lim_active > 0.25):
         indicators.append(
             TechnicalIndicator(
@@ -187,7 +195,6 @@ def _evaluate_dynamics_and_artifacts(
             )
         )
 
-    # 2. Crest-factor change indicator
     if crest_delta <= -5.0:
         indicators.append(
             TechnicalIndicator(
@@ -214,7 +221,6 @@ def _evaluate_dynamics_and_artifacts(
             )
         )
 
-    # 3. Loudness-range (LRA) change indicator
     if lra_src >= 3.0 and (lra_delta <= -3.0 or lra_mst < 0.5 * lra_src):
         indicators.append(
             TechnicalIndicator(
@@ -241,7 +247,6 @@ def _evaluate_dynamics_and_artifacts(
             )
         )
 
-    # 4. Transient degradation indicator
     if trans_delta <= -3.0:
         indicators.append(
             TechnicalIndicator(
@@ -257,7 +262,6 @@ def _evaluate_dynamics_and_artifacts(
             )
         )
 
-    # 5. Stereo compatibility indicator
     stereo_ok = True
     if (
         master_stereo.phase_correlation_avg < 0.20
@@ -284,10 +288,9 @@ def _evaluate_dynamics_and_artifacts(
             )
         )
 
-    # 6. Unexpected clipping indicator
     unexpected_clipping = bool(
         (effective_ceiling_dbtp <= -0.1 and master_diag_clipped > 0)
-        or (float(master_loud["true_peak_dbtp"]) > effective_ceiling_dbtp + 0.08)
+        or (float(master_loud["true_peak_dbtp"]) > effective_ceiling_dbtp + 0.05)
     )
     if unexpected_clipping:
         indicators.append(
@@ -304,7 +307,6 @@ def _evaluate_dynamics_and_artifacts(
             )
         )
 
-    # 7. Non-finite indicator
     if not all_finite:
         indicators.append(
             TechnicalIndicator(
@@ -317,7 +319,6 @@ def _evaluate_dynamics_and_artifacts(
             )
         )
 
-    # 8. Spectral balance deviation indicator
     if max_spec_dev > 6.0 and source_loud["integrated_lufs"] > -70.0:
         worst_band = max(band_deltas, key=lambda b: abs(band_deltas[b]))
         indicators.append(
@@ -334,7 +335,6 @@ def _evaluate_dynamics_and_artifacts(
             )
         )
 
-    # 9. Codec overshoot indicator
     if codec_check is not None and codec_check.status == "WARN":
         peaks = [v for v in (codec_check.aac_256k_dbtp, codec_check.mp3_320k_dbtp) if v is not None]
         worst_codec = max(peaks) if peaks else 0.0
@@ -392,6 +392,7 @@ def run_closed_loop_mastering(
     max_iterations: int = 5,
     run_codec_sim: bool = True,
     reuse_upstream_cache: bool = True,
+    vst3_crash_recovered: bool = False,
 ) -> QcReport:
     """Execute closed-loop mastering optimization: Analyze -> Render -> Measure -> Evaluate -> Correct -> Verify."""
     requested_snapshot = copy.deepcopy(dump_model(recipe))
@@ -402,13 +403,20 @@ def run_closed_loop_mastering(
     loaded: LoadedAudio = load_audio(input_wav)
     orig_audio = loaded.data.copy()
     sr = loaded.sample_rate
+    fingerprint = compute_source_fingerprint(input_wav, orig_audio, sr, loaded.channels)
 
-    # Step 1: Analyze original input mix
+    # Step 1: Analyze original input mix & detect source musical sections once
     source_loud = measure_lufs_and_true_peak(orig_audio, sr)
     source_stereo = _stereo_metrics(orig_audio, sr)
     source_spec, source_diag = _spectrum_and_diagnostics(orig_audio, sr)
     source_transient_db = compute_transient_index_db(orig_audio, sr)
     source_spec_dict = dump_model(source_spec)
+    source_sections = detect_musical_sections(
+        orig_audio,
+        sr,
+        track_lufs=float(source_loud["integrated_lufs"]),
+        track_spec_rel=source_spec_dict,
+    )
 
     out_path = Path(output_wav)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -419,8 +427,12 @@ def run_closed_loop_mastering(
     upstream_all = work_recipe.chain[:-1]
     limiter_mod = work_recipe.chain[-1]
 
-    processing_engines: list[StageEngineInfo] = []
-    upstream_stage_stats: list[dict[str, Any]] = []
+    reg_modules: dict[str, Any] = {}
+    if DEFAULT_REGISTRY_PATH.exists():
+        try:
+            reg_modules = json.loads(DEFAULT_REGISTRY_PATH.read_text(encoding="utf-8")).get("modules", {})
+        except Exception:
+            reg_modules = {}
 
     def _render_upstream_from_source() -> tuple[np.ndarray, list[dict[str, Any]], list[StageEngineInfo], list[str]]:
         buf = orig_audio.copy()
@@ -452,8 +464,19 @@ def run_closed_loop_mastering(
             raw_plug_path = getattr(proc, "plugin_path", None)
             plug_path = str(raw_plug_path) if raw_plug_path is not None else None
             fb_used = bool(getattr(proc, "fallback_used", False))
+            fb_type = str(getattr(proc, "fallback_type", "none"))
             fb_reason = getattr(proc, "fallback_reason", None)
-            if fb_used and fb_reason:
+
+            # Record native VST3 process crash recovery if restarted by worker/UI supervisor with --no-vst3
+            reg_entry = reg_modules.get(mod.module, {})
+            if vst3_crash_recovered and not prefer_vst3 and reg_entry.get("engine") == "vst3_or_fallback":
+                req_eng = "VST3"
+                plug_name = reg_entry.get("preferred_vst3")
+                fb_used = True
+                fb_type = "native_crash"
+                fb_reason = "Previous worker process crashed natively during VST3 execution; recovered via built-in DSP"
+                local_warnings.append(f"{mod.module}: {fb_reason}")
+            elif fb_used and fb_reason:
                 local_warnings.append(f"{mod.module}: {fb_reason}")
 
             before = measure_lufs_and_true_peak(buf, sr)
@@ -469,6 +492,7 @@ def run_closed_loop_mastering(
                 if proc.engine_label != "VST3":
                     raise
                 fb_used = True
+                fb_type = "python_exception"
                 fb_reason = f"VST3 failed ({exc}); used built-in fallback"
                 local_warnings.append(f"{mod.module}: {fb_reason}")
                 proc = build_processor_for_module(mod, prefer_vst3=False)
@@ -489,7 +513,7 @@ def run_closed_loop_mastering(
                     "params": dump_model(mod.params),
                     "before": before,
                     "after": after,
-                    "stats": getattr(proc, "stats", {}),
+                    "stats": _public_limiter_stats(getattr(proc, "stats", {})),
                 }
             )
             local_engines.append(
@@ -501,6 +525,7 @@ def run_closed_loop_mastering(
                     plugin_name=plug_name,
                     plugin_path=plug_path,
                     fallback_used=fb_used,
+                    fallback_type=fb_type,  # type: ignore[arg-type]
                     fallback_reason=fb_reason,
                 )
             )
@@ -509,7 +534,6 @@ def run_closed_loop_mastering(
     pre_limiter_audio, upstream_stage_stats, processing_engines, upstream_warnings = _render_upstream_from_source()
     render_warnings.extend(upstream_warnings)
 
-    # Append final limiter engine info
     processing_engines.append(
         StageEngineInfo(
             module="limiter",
@@ -536,12 +560,11 @@ def run_closed_loop_mastering(
     candidates: list[_CandidateRecord] = []
     temp_files: list[Path] = []
 
-    converged = False
-    loudness_target_reached = False
     transparent_limit_reached = False
     stop_reason = ""
 
     is_silent = bool(pre_limiter_loud["integrated_lufs"] <= -70.0)
+    backup_existing: Optional[Path] = None
 
     try:
         for it in range(1, effective_max_iters + 1):
@@ -617,7 +640,10 @@ def run_closed_loop_mastering(
             actual_tp = float(exp_loud["true_peak_dbtp"])
             lufs_delta = round(actual_lufs - target_lufs, 2)
 
-            lim_stats = dict(lim_proc.stats)
+            raw_lim_stats = dict(lim_proc.stats)
+            gr_100hz = raw_lim_stats.pop("_gr_envelope_100hz", None)
+            lim_stats = _public_limiter_stats(raw_lim_stats)
+
             lim_max_gr = float(lim_stats.get("max_gain_reduction_db", 0.0))
             lim_p95_gr = float(lim_stats.get("p95_gain_reduction_db", 0.0))
             lim_active = float(lim_stats.get("active_limiting_ratio", 0.0))
@@ -629,7 +655,6 @@ def run_closed_loop_mastering(
 
             notes: list[str] = []
 
-            # Evaluate whether positive loudness boost is blocked by dynamics/GR protection
             boost_blocked_reason: Optional[str] = None
             if not is_silent and lufs_delta < -LOUDNESS_TOLERANCE_LU:
                 if gain_capped or lim_max_gr >= max_gr_budget_db - 0.05:
@@ -663,7 +688,6 @@ def run_closed_loop_mastering(
                         f"+{MAX_GAIN_OFFSET_DB:.1f} dB optimizer gain range (achieved {actual_lufs:.2f} LUFS)."
                     )
 
-            # Decide whether to run FFmpeg codec check on this candidate
             pcm_settled = (
                 not optimize
                 or is_silent
@@ -690,16 +714,18 @@ def run_closed_loop_mastering(
                                 f"Post-codec True Peak {worst_codec_tp:+.2f} dBTP exceeded {codec_res.threshold_dbtp:+.1f} dBTP."
                             )
 
+            # Hard acceptance constraints: True-Peak compliance, finiteness, zero unexpected clipping, and GR budget
             tp_safe = bool(
                 export_ver.all_finite
-                and actual_tp <= requested_ceiling_dbtp + 0.03
-                and actual_tp <= effective_ceiling_dbtp + 0.03
+                and actual_tp <= requested_ceiling_dbtp + 0.02
+                and actual_tp <= effective_ceiling_dbtp + 0.02
             )
             unexpected_clip = bool(effective_ceiling_dbtp <= -0.1 and exp_diag.hard_clipped_samples > 0)
-            valid = bool(export_ver.all_finite and not unexpected_clip and actual_tp <= requested_ceiling_dbtp + 0.15)
+            gr_within_policy = bool(lim_max_gr <= max_gr_budget_db + 0.35)
+            valid = bool(tp_safe and not unexpected_clip and gr_within_policy)
 
             tp_excess = max(0.0, actual_tp - effective_ceiling_dbtp) + max(0.0, actual_tp - requested_ceiling_dbtp)
-            dyn_excess = max(0.0, lim_max_gr - (max_gr_budget_db + 0.25)) + max(0.0, -4.5 - crest_delta_pre)
+            dyn_excess = max(0.0, lim_max_gr - max_gr_budget_db) + max(0.0, -4.5 - crest_delta_pre)
             lufs_err = 0.0 if is_silent else abs(actual_lufs - target_lufs)
             codec_unverified_tiebreak = 0.05 if (run_codec_sim and codec_res is None) else 0.0
             score = round(
@@ -715,6 +741,8 @@ def run_closed_loop_mastering(
                 notes.append(boost_blocked_reason)
             if abs(lufs_delta) <= LOUDNESS_TOLERANCE_LU and not is_silent:
                 notes.append(f"Loudness within +/-{LOUDNESS_TOLERANCE_LU:.2f} LU target window.")
+            if not valid:
+                notes.append("Candidate rejected by hard safety constraint (True-Peak ceiling, clipping, or GR budget).")
 
             iteration_history.append(
                 OptimizationIteration(
@@ -745,6 +773,7 @@ def run_closed_loop_mastering(
                     gain_offset_db=gain_offset_db,
                     effective_ceiling_dbtp=effective_ceiling_dbtp,
                     limiter_stats=lim_stats,
+                    limiter_gr_100hz=gr_100hz,
                     after_limiter_loud=after_limiter_loud,
                     export_ver=export_ver,
                     exported_loud=exp_loud,
@@ -759,27 +788,23 @@ def run_closed_loop_mastering(
                 )
             )
 
-            # Stopping & Correction Decision Logic
             if not optimize:
-                loudness_target_reached = bool(not is_silent and abs(lufs_delta) <= LOUDNESS_TOLERANCE_LU)
-                converged = bool(tp_safe and codec_overshoot_db == 0.0 and (is_silent or loudness_target_reached))
                 stop_reason = "Optimization disabled; single-pass render verified."
                 break
 
             if is_silent:
-                converged = True
-                loudness_target_reached = False
                 stop_reason = (
-                    f"Source audio is below loudness gating floor ({FLOOR:.1f} / -70.0 LUFS); "
+                    f"SILENT_SOURCE: Source audio is below loudness gating floor ({FLOOR:.1f} / -70.0 LUFS); "
                     "skipped loudness boost to avoid amplifying silence."
                 )
                 break
 
             # 1. True-Peak overshoot correction
-            if actual_tp > effective_ceiling_dbtp + 0.02:
+            if actual_tp > effective_ceiling_dbtp + 0.02 or actual_tp > requested_ceiling_dbtp + 0.02:
                 if it < effective_max_iters and effective_ceiling_dbtp > MIN_CEILING_DBTP + 1e-4:
-                    step = max(0.10, round((actual_tp - effective_ceiling_dbtp) + 0.08, 2))
-                    next_ceil = max(MIN_CEILING_DBTP, round(effective_ceiling_dbtp - step, 2))
+                    ref_ceil = min(effective_ceiling_dbtp, requested_ceiling_dbtp)
+                    step = max(0.10, round((actual_tp - ref_ceil) + 0.08, 2))
+                    next_ceil = max(MIN_CEILING_DBTP, round(ref_ceil - step, 2))
                     applied_corrections.append(
                         AppliedCorrection(
                             iteration=it,
@@ -789,7 +814,7 @@ def run_closed_loop_mastering(
                             delta=round(next_ceil - effective_ceiling_dbtp, 3),
                             reason=(
                                 f"Exported True Peak ({actual_tp:+.2f} dBTP) exceeded ceiling "
-                                f"({effective_ceiling_dbtp:+.2f} dBTP); lowered ceiling."
+                                f"({ref_ceil:+.2f} dBTP); lowered ceiling."
                             ),
                         )
                     )
@@ -826,8 +851,7 @@ def run_closed_loop_mastering(
                     break
 
             # 3. Full convergence check
-            if abs(lufs_delta) <= LOUDNESS_TOLERANCE_LU and tp_safe and codec_overshoot_db == 0.0:
-                # Ensure codec check actually ran if requested
+            if abs(lufs_delta) <= LOUDNESS_TOLERANCE_LU and valid and codec_overshoot_db == 0.0:
                 if run_codec_sim and codec_res is None:
                     codec_res = codec_sim.run_codec_simulation(cand_path)
                     candidates[-1].codec_check = codec_res
@@ -841,6 +865,8 @@ def run_closed_loop_mastering(
                         if measured_peaks and max(measured_peaks) > float(codec_res.threshold_dbtp):
                             worst_codec_tp = max(measured_peaks)
                             codec_overshoot_db = worst_codec_tp - float(codec_res.threshold_dbtp)
+                            candidates[-1].score = round(candidates[-1].score + 50.0 * codec_overshoot_db, 4)
+                            iteration_history[-1].score = candidates[-1].score
                             if it < effective_max_iters and effective_ceiling_dbtp > MIN_CEILING_DBTP + 1e-4:
                                 step = max(0.25, min(1.50, round(codec_overshoot_db + 0.20, 2)))
                                 next_ceil = max(MIN_CEILING_DBTP, round(effective_ceiling_dbtp - step, 2))
@@ -860,15 +886,13 @@ def run_closed_loop_mastering(
                                 effective_ceiling_dbtp = next_ceil
                                 continue
                 if codec_overshoot_db == 0.0:
-                    converged = True
-                    loudness_target_reached = True
                     stop_reason = (
                         f"Converged within +/-{LOUDNESS_TOLERANCE_LU:.2f} LU of target ({target_lufs:.2f} LUFS) "
                         f"with verified {effective_ceiling_dbtp:+.2f} dBTP ceiling."
                     )
                     break
 
-            # 4. Loudness adjustment (bounded & dynamics-aware)
+            # 4. Loudness adjustment
             if lufs_delta < -LOUDNESS_TOLERANCE_LU:
                 if boost_blocked_reason is not None:
                     transparent_limit_reached = True
@@ -891,7 +915,6 @@ def run_closed_loop_mastering(
                         unresolved_issues.append(stop_reason)
                         break
 
-                # Respect remaining GR headroom before limit() clamps
                 req_gain = float(lim_stats.get("requested_gain_db", 0.0))
                 inp_gain = float(lim_stats.get("input_gain_db", 0.0))
                 remaining_gr_headroom = max(0.0, max_gr_budget_db - lim_max_gr)
@@ -962,10 +985,17 @@ def run_closed_loop_mastering(
         if not candidates:
             raise RuntimeError("Optimization failed to produce any candidate audio.")
 
+        # HARD SAFETY GATE: never select an invalid/unsafe candidate regardless of score
         valid_cands = [c for c in candidates if c.valid]
-        best = min(valid_cands if valid_cands else candidates, key=lambda c: c.score)
+        if not valid_cands:
+            raise RuntimeError(
+                "All candidate renders failed hard safety acceptance constraints "
+                "(True-Peak ceiling, finiteness, clipping, or gain-reduction budget); "
+                "refusing to overwrite output."
+            )
+        best = min(valid_cands, key=lambda c: c.score)
 
-        # Ensure codec simulation has run on the selected best candidate when enabled
+        # Ensure codec simulation runs on the selected best candidate when enabled
         if run_codec_sim and best.codec_check is None:
             best.codec_check = codec_sim.run_codec_simulation(best.cand_path)
             for hist in iteration_history:
@@ -975,16 +1005,69 @@ def run_closed_loop_mastering(
                     hist.mp3_320k_dbtp = best.codec_check.mp3_320k_dbtp
 
         if progress_cb:
-            progress_cb("export", 92, "Finalizing verified master audio...")
+            progress_cb("export", 92, "Finalizing and independently verifying master audio...")
 
-        # Atomically promote best candidate to output_wav (preserving previous output if anything failed earlier)
+        # Backup pre-existing output before atomic promotion so rollback is guaranteed if final verification fails
+        if out_path.is_file():
+            fd_b, bak_name = tempfile.mkstemp(
+                dir=str(out_path.parent),
+                prefix=f".{out_path.stem}_prevbak_",
+                suffix=out_path.suffix,
+            )
+            os.close(fd_b)
+            backup_existing = Path(bak_name)
+            shutil.copy2(str(out_path), str(backup_existing))
+
         os.replace(str(best.cand_path), str(out_path))
         temp_files = [p for p in temp_files if p != best.cand_path]
+
+        # Dedicated independent verification of the final promoted file on disk
+        reverified_loaded = load_audio(out_path)
+        reverified_finite = bool(np.isfinite(reverified_loaded.data).all())
+        reverified_tp_lin = true_peak_linear(reverified_loaded.data, 4)
+        reverified_tp_dbtp = round(float(_lin_to_db(reverified_tp_lin)), 2)
+        reverified_spk_dbfs = round(float(_lin_to_db(float(np.max(np.abs(reverified_loaded.data))))), 2)
+        reverified_clipped = int(np.sum(np.abs(reverified_loaded.data) >= 0.9999))
+
+        if (
+            not reverified_finite
+            or reverified_tp_dbtp > requested_ceiling_dbtp + 0.03
+            or (best.effective_ceiling_dbtp <= -0.1 and reverified_clipped > 0)
+        ):
+            if backup_existing is not None and backup_existing.is_file():
+                os.replace(str(backup_existing), str(out_path))
+                backup_existing = None
+            else:
+                out_path.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"Final post-promotion verification failed (TP={reverified_tp_dbtp:+.2f} dBTP, "
+                f"ceiling={requested_ceiling_dbtp:+.2f} dBTP); rolled back output."
+            )
+
+        if backup_existing is not None:
+            backup_existing.unlink(missing_ok=True)
+            backup_existing = None
+    except Exception:
+        if backup_existing is not None and backup_existing.is_file():
+            os.replace(str(backup_existing), str(out_path))
+        raise
     finally:
+        if backup_existing is not None:
+            backup_existing.unlink(missing_ok=True)
         for tmp in temp_files:
             tmp.unlink(missing_ok=True)
 
-    # Build complete stage_measurements for the selected best candidate
+    # Evaluate source-aligned section-by-section post-master QC on the verified final audio
+    section_qc = evaluate_section_qc(
+        orig_audio,
+        sr,
+        reverified_loaded.data,
+        reverified_loaded.sample_rate,
+        source_sections=source_sections,
+        limiter_gr_db_series=best.limiter_gr_100hz,
+        limiter_series_sr=100,
+    )
+
     eff_limiter_params = dump_model(limiter_mod.params)
     eff_limiter_params["ceiling_dbtp"] = round(best.effective_ceiling_dbtp, 3)
     stage_stats = list(upstream_stage_stats) + [
@@ -1003,27 +1086,40 @@ def run_closed_loop_mastering(
         effective_recipe_dict["chain"][-1]["params"]["ceiling_dbtp"] = round(best.effective_ceiling_dbtp, 3)
 
     best_lufs = float(best.exported_loud["integrated_lufs"])
-    best_tp = float(best.exported_loud["true_peak_dbtp"])
+    best_tp = reverified_tp_dbtp
     best_lufs_delta = round(best_lufs - target_lufs, 2)
 
-    if not is_silent and abs(best_lufs_delta) <= LOUDNESS_TOLERANCE_LU:
-        loudness_target_reached = True
+    loudness_target_reached = bool(not is_silent and abs(best_lufs_delta) <= LOUDNESS_TOLERANCE_LU)
 
-    codec_safe = bool(
-        best.codec_check is None
-        or best.codec_check.status in ("PASS", "SKIPPED")
-    )
+    # Explicitly distinguish codec PASS vs SKIPPED vs NOT_RUN vs WARN
+    codec_status_str: str = best.codec_check.status if best.codec_check is not None else "NOT_RUN"
+    codec_verified = bool(codec_status_str == "PASS")
+    codec_safe = bool(codec_status_str == "PASS") if codec_status_str in ("PASS", "WARN") else True
+
     tp_safe_final = bool(
-        best.export_ver.all_finite
-        and best_tp <= requested_ceiling_dbtp + 0.05
-        and best_tp <= best.effective_ceiling_dbtp + 0.05
+        reverified_finite
+        and best_tp <= requested_ceiling_dbtp + 0.02
+        and best_tp <= best.effective_ceiling_dbtp + 0.02
     )
 
-    # Assemble QC status & warnings
+    # Accurate convergence flag derived strictly from the selected final candidate
+    converged_final = bool(
+        optimize
+        and not is_silent
+        and tp_safe_final
+        and loudness_target_reached
+        and codec_status_str != "WARN"
+    )
+    if not stop_reason:
+        stop_reason = (
+            f"Selected iteration {best.iteration}/{len(iteration_history)} "
+            f"(converged={converged_final}, codec={codec_status_str})."
+        )
+
     qc_warnings: list[str] = []
     status = "PASS"
 
-    if not best.export_ver.all_finite or best_tp > requested_ceiling_dbtp + 0.15:
+    if not reverified_finite or best_tp > requested_ceiling_dbtp + 0.15:
         status = "FAIL"
         qc_warnings.append(
             f"True Peak {best_tp} dBTP exceeded requested ceiling {requested_ceiling_dbtp} dBTP."
@@ -1056,12 +1152,12 @@ def run_closed_loop_mastering(
         master_loud=best.exported_loud,
         master_stereo=best.exported_stereo,
         master_spec_dict=master_spec_dict,
-        master_diag_clipped=best.exported_diag.hard_clipped_samples,
+        master_diag_clipped=reverified_clipped,
         master_transient_db=best.exported_transient_db,
         limiter_stats=best.limiter_stats,
         max_gr_budget_db=max_gr_budget_db,
         effective_ceiling_dbtp=best.effective_ceiling_dbtp,
-        all_finite=best.export_ver.all_finite,
+        all_finite=reverified_finite,
         target_lufs=target_lufs,
         loudness_target_reached=loudness_target_reached,
         transparent_limit_reached=transparent_limit_reached,
@@ -1101,11 +1197,13 @@ def run_closed_loop_mastering(
 
     opt_summary = OptimizationSummary(
         enabled=bool(optimize),
-        converged=bool(converged),
-        loudness_target_reached=bool(loudness_target_reached),
+        converged=converged_final,
+        loudness_target_reached=loudness_target_reached,
         transparent_limit_reached=bool(transparent_limit_reached),
         true_peak_safe=tp_safe_final,
         codec_safe=codec_safe,
+        codec_verified=codec_verified,
+        codec_status=codec_status_str,  # type: ignore[arg-type]
         iterations_run=len(iteration_history),
         max_iterations=effective_max_iters,
         selected_iteration=best.iteration,
@@ -1121,19 +1219,20 @@ def run_closed_loop_mastering(
 
     final_ver = FinalVerificationReport(
         verified=bool(tp_safe_final and not dyn_report.unexpected_clipping),
-        all_finite=best.export_ver.all_finite,
+        independently_reverified=True,
+        all_finite=reverified_finite,
         no_unexpected_clipping=not dyn_report.unexpected_clipping,
         requested_ceiling_dbtp=requested_ceiling_dbtp,
         effective_ceiling_dbtp=round(best.effective_ceiling_dbtp, 3),
         post_dsp_true_peak_dbtp=best.export_ver.post_dsp_true_peak_dbtp,
         post_src_true_peak_dbtp=best.export_ver.post_src_true_peak_dbtp,
         exported_true_peak_dbtp=best_tp,
-        exported_sample_peak_dbfs=best.export_ver.exported_sample_peak_dbfs,
+        exported_sample_peak_dbfs=reverified_spk_dbfs,
         ceiling_headroom_db=round(best.effective_ceiling_dbtp - best_tp, 2),
         export_trim_applied_db=best.export_ver.export_trim_applied_db,
-        sample_rate_hz=best.export_ver.sample_rate_hz,
+        sample_rate_hz=reverified_loaded.sample_rate,
         bit_depth=best.export_ver.bit_depth,
-        codec_verification_status=best.codec_check.status if best.codec_check is not None else "SKIPPED",
+        codec_verification_status=codec_status_str,  # type: ignore[arg-type]
     )
 
     effective_params = {
@@ -1144,7 +1243,7 @@ def run_closed_loop_mastering(
         "limiter_input_gain_db": round(float(best.limiter_stats.get("input_gain_db", 0.0)), 3),
         "limiter_max_gr_budget_db": max_gr_budget_db,
         "export_trim_applied_db": best.export_ver.export_trim_applied_db,
-        "sample_rate_hz": best.export_ver.sample_rate_hz,
+        "sample_rate_hz": reverified_loaded.sample_rate,
         "bit_depth": best.export_ver.bit_depth,
         "dither": work_recipe.export.dither,
         "active_chain": [
@@ -1174,6 +1273,7 @@ def run_closed_loop_mastering(
         output_file=str(out_path.resolve()),
         stage_measurements=stage_stats,
         source_measurements=source_loud,
+        source_fingerprint=dump_model(fingerprint),
         requested_recipe=requested_snapshot,
         effective_recipe=effective_recipe_dict,
         effective_parameters=effective_params,
@@ -1182,9 +1282,9 @@ def run_closed_loop_mastering(
         dynamics_and_artifacts=dyn_report,
         final_verification=final_ver,
         processing_engines=processing_engines,
+        section_qc=section_qc,
         unresolved_issues=unresolved_issues,
     )
 
     out_path.with_suffix(".stages.json").write_text(json.dumps(stage_stats, indent=2), encoding="utf-8")
     return qc
-

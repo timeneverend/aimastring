@@ -24,6 +24,7 @@ def run_mastering_chain(
     optimize: bool = True,
     max_opt_iterations: int = 5,
     run_codec_sim: bool = True,
+    vst3_crash_recovered: bool = False,
 ) -> QcReport:
     """Execute the validated DSP chain with closed-loop optimization and write mastered audio + QC sidecars."""
     qc = run_closed_loop_mastering(
@@ -35,6 +36,7 @@ def run_mastering_chain(
         optimize=optimize,
         max_iterations=max_opt_iterations,
         run_codec_sim=run_codec_sim,
+        vst3_crash_recovered=vst3_crash_recovered,
     )
 
     out_path = Path(output_wav)

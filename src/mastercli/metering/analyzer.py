@@ -1,12 +1,32 @@
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
-from scipy.signal import butter, lfilter, resample_poly, sosfilt
+from scipy.signal import butter, sosfilt
 
 from mastercli.io.loader import LoadedAudio, load_audio
+from mastercli.metering.cache import (
+    GLOBAL_ANALYSIS_CACHE,
+    compute_file_sha256_fast,
+    compute_source_fingerprint,
+)
+from mastercli.metering.diagnostics import (
+    build_mastering_diagnostics,
+    build_processor_guidance,
+    estimate_mastering_feasibility,
+)
+from mastercli.metering.precision import k_weight as _k_weight, measure_lufs_and_true_peak
+from mastercli.metering.sections import detect_musical_sections
+from mastercli.metering.spectral import (
+    compute_band_crest_factors,
+    compute_loudness_distribution,
+    compute_spectral_intelligence,
+    compute_transient_analysis,
+)
 from mastercli.schemas.analysis import (
     AnalysisReport,
     DiagnosticsInfo,
@@ -16,36 +36,45 @@ from mastercli.schemas.analysis import (
     StereoMetrics,
     TargetContext,
 )
-from mastercli.schemas.qc import QcReport
 from mastercli.schemas.compat import dump_model
-
-
-from mastercli.metering.precision import k_weight as _k_weight, measure_lufs_and_true_peak
+from mastercli.schemas.qc import QcReport
 
 
 def _stereo_metrics(audio: np.ndarray, sr: int) -> StereoMetrics:
     eps = 1e-12
     L, R = audio[:, 0], audio[:, 1]
-    corr_avg = float(np.dot(L, R) / (np.linalg.norm(L) * np.linalg.norm(R) + eps))
+    nl = float(np.linalg.norm(L))
+    nr = float(np.linalg.norm(R))
+    corr_avg = float(np.dot(L, R) / (nl * nr + eps)) if (nl > 1e-9 and nr > 1e-9) else 1.0
 
     # Min correlation across 500ms windows
     win = max(1, int(0.5 * sr))
     corrs = []
     for i in range(0, max(1, len(L) - win + 1), win):
         l_s, r_s = L[i : i + win], R[i : i + win]
-        corrs.append(float(np.dot(l_s, r_s) / (np.linalg.norm(l_s) * np.linalg.norm(r_s) + eps)))
+        nls = float(np.linalg.norm(l_s))
+        nrs = float(np.linalg.norm(r_s))
+        if nls > 1e-8 and nrs > 1e-8:
+            corrs.append(float(np.dot(l_s, r_s) / (nls * nrs + eps)))
     corr_min = min(corrs) if corrs else corr_avg
 
     sos_lp = butter(4, min(180.0, 0.45 * sr) / (0.5 * sr), btype="lowpass", output="sos")
     low = sosfilt(sos_lp, audio, axis=0)
-    low_corr = float(np.dot(low[:, 0], low[:, 1]) / (np.linalg.norm(low[:, 0]) * np.linalg.norm(low[:, 1]) + eps))
+    nll = float(np.linalg.norm(low[:, 0]))
+    nlr = float(np.linalg.norm(low[:, 1]))
+    low_corr = float(np.dot(low[:, 0], low[:, 1]) / (nll * nlr + eps)) if (nll > 1e-9 and nlr > 1e-9) else 1.0
 
     mono = 0.5 * (L + R)
-    stereo_rms = np.sqrt(0.5 * (np.mean(L ** 2) + np.mean(R ** 2)) + eps)
-    mono_rms = np.sqrt(np.mean(mono ** 2) + eps)
-    mono_loss_db = float(20.0 * np.log10(mono_rms / stereo_rms))
-
-    lr_bal = float(20.0 * np.log10((np.sqrt(np.mean(L ** 2) + eps)) / (np.sqrt(np.mean(R ** 2) + eps))))
+    stereo_rms = float(np.sqrt(0.5 * (np.mean(L ** 2) + np.mean(R ** 2))))
+    mono_rms = float(np.sqrt(np.mean(mono ** 2)))
+    if stereo_rms < 1e-9:
+        mono_loss_db = 0.0
+        lr_bal = 0.0
+    else:
+        mono_loss_db = float(max(-120.0, 20.0 * np.log10(max(mono_rms, 1e-15) / stereo_rms)))
+        rms_l = float(np.sqrt(np.mean(L ** 2)))
+        rms_r = float(np.sqrt(np.mean(R ** 2)))
+        lr_bal = float(np.clip(20.0 * np.log10(max(rms_l, 1e-15) / max(rms_r, 1e-15)), -60.0, 60.0))
 
     return StereoMetrics(
         phase_correlation_avg=round(corr_avg, 3),
@@ -92,11 +121,9 @@ def _spectrum_and_diagnostics(audio: np.ndarray, sr: int) -> tuple[SpectrumBands
     mean_db = float(np.mean(list(raw_bands.values())))
     rel_bands = {k: round(v - mean_db, 2) for k, v in raw_bands.items()}
 
-    # Diagnostics
     clipped = int(np.sum(np.abs(audio) >= 0.9999))
     dc = round(float(np.mean(audio)), 6)
 
-    # Check 50 / 60 Hz hum spike (> 12 dB above neighbors)
     hum_hz = None
     for cand in (50, 60):
         idx = int(np.argmin(np.abs(freqs - cand)))
@@ -105,7 +132,6 @@ def _spectrum_and_diagnostics(audio: np.ndarray, sr: int) -> tuple[SpectrumBands
             hum_hz = cand
             break
 
-    # Estimate HF cutoff
     active = freqs[db_spec > (float(np.max(db_spec)) - 55.0)]
     hf_cutoff = round(float(np.max(active)) if active.size > 0 else 0.0, 1)
     suspected_lossy = bool(sr >= 44100 and 13000.0 <= hf_cutoff <= 16500.0)
@@ -128,19 +154,101 @@ def analyze_audio(
     ceiling_dbtp: float = -1.0,
     genre: str = "general",
     ref_path: str | Path | None = None,
+    use_cache: bool = True,
 ) -> AnalysisReport:
-    loaded: LoadedAudio = load_audio(path)
-    loud = measure_lufs_and_true_peak(loaded.data, loaded.sample_rate)
-    stereo = _stereo_metrics(loaded.data, loaded.sample_rate)
-    spectrum, diag = _spectrum_and_diagnostics(loaded.data, loaded.sample_rate)
+    p = Path(path)
+    src_file_sha = compute_file_sha256_fast(p) if use_cache else None
+    ref_file_sha = compute_file_sha256_fast(ref_path) if (use_cache and ref_path) else None
+
+    if use_cache and src_file_sha is not None:
+        cache_key = GLOBAL_ANALYSIS_CACHE.make_key(
+            src_file_sha,
+            target_lufs=target_lufs,
+            ceiling_dbtp=ceiling_dbtp,
+            genre=genre,
+            ref_sha256=ref_file_sha,
+        )
+        cached = GLOBAL_ANALYSIS_CACHE.get(cache_key)
+        if isinstance(cached, AnalysisReport):
+            cached.file.name = p.name
+            return cached
+    else:
+        cache_key = None
+
+    loaded: LoadedAudio = load_audio(p)
+    audio = loaded.data
+    sr = loaded.sample_rate
+
+    fingerprint = compute_source_fingerprint(p, audio, sr, loaded.channels)
+    loud_dict = measure_lufs_and_true_peak(audio, sr)
+    loud_metrics = LoudnessMetrics(**loud_dict)
+    loud_dist = compute_loudness_distribution(audio, sr, loud_dict)
+    stereo = _stereo_metrics(audio, sr)
+    spectrum_8, diag = _spectrum_and_diagnostics(audio, sr)
+
+    band_crests = compute_band_crest_factors(audio, sr)
+    transients = compute_transient_analysis(audio, sr, band_crests=band_crests)
+    spectral_intel = compute_spectral_intelligence(audio, sr, band_crests=band_crests)
+    sections = detect_musical_sections(
+        audio,
+        sr,
+        track_lufs=loud_metrics.integrated_lufs,
+        track_spec_rel=dump_model(spectrum_8),
+    )
 
     reference_delta_db = None
+    ref_intel = None
     if ref_path:
-        from mastercli.workflow.ref_match import compute_reference_delta_from_spectrum
+        from mastercli.workflow.ref_match import build_reference_intelligence, compute_reference_delta_from_spectrum
 
-        reference_delta_db = compute_reference_delta_from_spectrum(spectrum, ref_path)
+        reference_delta_db = compute_reference_delta_from_spectrum(spectrum_8, ref_path)
+        _, ref_intel = build_reference_intelligence(
+            mix_loudness=loud_metrics,
+            mix_loud_dist=loud_dist,
+            mix_transients=transients,
+            mix_stereo=stereo,
+            mix_spectrum_8=spectrum_8,
+            mix_spectral=spectral_intel,
+            mix_sections=sections,
+            ref_path=ref_path,
+        )
 
-    return AnalysisReport(
+    diagnostics = build_mastering_diagnostics(
+        loudness=loud_metrics,
+        loud_dist=loud_dist,
+        transients=transients,
+        stereo=stereo,
+        spectrum_8=spectrum_8,
+        spectral=spectral_intel,
+        preflight=diag,
+        sections=sections,
+        target_lufs=target_lufs,
+        ceiling_dbtp=ceiling_dbtp,
+        ref_intel=ref_intel,
+    )
+    guidance = build_processor_guidance(
+        loudness=loud_metrics,
+        loud_dist=loud_dist,
+        transients=transients,
+        stereo=stereo,
+        spectrum_8=spectrum_8,
+        spectral=spectral_intel,
+        preflight=diag,
+        diagnostics=diagnostics,
+        target_lufs=target_lufs,
+        ceiling_dbtp=ceiling_dbtp,
+        ref_intel=ref_intel,
+    )
+    feasibility = estimate_mastering_feasibility(
+        loudness=loud_metrics,
+        loud_dist=loud_dist,
+        transients=transients,
+        spectrum_8=spectrum_8,
+        target_lufs=target_lufs,
+        ceiling_dbtp=ceiling_dbtp,
+    )
+
+    report = AnalysisReport(
         file=FileInfo(
             name=loaded.path.name,
             duration_sec=round(loaded.data.shape[0] / loaded.sample_rate, 2),
@@ -148,9 +256,9 @@ def analyze_audio(
             bit_depth=loaded.bit_depth,
             channels=loaded.channels,
         ),
-        loudness=LoudnessMetrics(**loud),
+        loudness=loud_metrics,
         stereo=stereo,
-        spectrum_db_rel_mean=spectrum,
+        spectrum_db_rel_mean=spectrum_8,
         diagnostics=diag,
         target_context=TargetContext(
             genre=genre,
@@ -158,115 +266,181 @@ def analyze_audio(
             ceiling_dbtp=ceiling_dbtp,
             reference_delta_db=reference_delta_db,
         ),
+        source_fingerprint=fingerprint,
+        loudness_distribution=loud_dist,
+        transients=transients,
+        spectral_intelligence=spectral_intel,
+        musical_sections=sections,
+        mastering_diagnostics=diagnostics,
+        processor_guidance=guidance,
+        feasibility=feasibility,
+        reference_intelligence=ref_intel,
     )
+
+    if use_cache and cache_key is not None:
+        GLOBAL_ANALYSIS_CACHE.put(cache_key, report)
+    return report
+
+
+def _recipe_skeleton_dict(target_lufs: float, ceiling_dbtp: float, sample_rate_hz: int = 48000) -> dict[str, Any]:
+    return {
+        "schema_version": "recipe.v1",
+        "rationale": "Concise mastering notes based on the analysis metrics.",
+        "chain": [
+            {
+                "module": "pre_stage",
+                "bypass": False,
+                "params": {
+                    "gain_db": 0.0,
+                    "remove_dc": True,
+                    "hpf_hz": 25.0,
+                    "hpf_slope_db": 18,
+                },
+            },
+            {
+                "module": "eq",
+                "bypass": False,
+                "params": {
+                    "phase_mode": "minimum",
+                    "bands": [
+                        {
+                            "channel": "stereo",
+                            "type": "bell",
+                            "freq_hz": 250.0,
+                            "gain_db": -1.5,
+                            "q": 1.2,
+                            "dynamic_db": 0.0,
+                        }
+                    ],
+                },
+            },
+            {
+                "module": "bus_comp",
+                "bypass": False,
+                "params": {
+                    "threshold_db": -16.0,
+                    "ratio": 1.6,
+                    "attack_ms": 40.0,
+                    "release_ms": 180.0,
+                    "knee_db": 4.0,
+                    "sc_hpf_hz": 100.0,
+                    "makeup_db": 0.0,
+                    "mix": 1.0,
+                },
+            },
+            {
+                "module": "saturation",
+                "bypass": True,
+                "params": {
+                    "mode": "tape",
+                    "drive_db": 1.5,
+                    "mix": 0.25,
+                    "oversample": 4,
+                },
+            },
+            {
+                "module": "imager",
+                "bypass": False,
+                "params": {
+                    "mono_below_hz": 140.0,
+                    "mid_width": 1.0,
+                    "high_width": 1.05,
+                    "high_crossover_hz": 2000.0,
+                },
+            },
+            {
+                "module": "limiter",
+                "bypass": False,
+                "params": {
+                    "target_lufs": target_lufs,
+                    "ceiling_dbtp": ceiling_dbtp,
+                    "lookahead_ms": 2.0,
+                    "release_ms": 80.0,
+                    "oversample": 4,
+                },
+            },
+        ],
+        "export": {
+            "format": "wav",
+            "sample_rate_hz": sample_rate_hz,
+            "bit_depth": 24,
+            "dither": "none",
+            "fade_in_ms": 10.0,
+            "fade_out_ms": 100.0,
+            "metadata": {
+                "title": None,
+                "artist": None,
+                "album": None,
+                "isrc": None,
+            },
+        },
+    }
+
+
+def _compact_privacy_safe_analysis_dict(report: AnalysisReport) -> dict[str, Any]:
+    """Prepare a privacy-safe, compact `analysis.v1` JSON copy for external AI chat prompts."""
+    d = copy.deepcopy(dump_model(report))
+    ext = Path(report.file.name).suffix.lower() or ".wav"
+    d["file"]["name"] = f"source_mix{ext}"
+    # Keep prompt compact by omitting dense 48-point raw plotting arrays already covered by 31-band RTA
+    spec_i = d.get("spectral_intelligence")
+    if isinstance(spec_i, dict):
+        spec_i.pop("smoothed_curve_hz", None)
+        spec_i.pop("smoothed_curve_rel_db", None)
+    return d
 
 
 def build_ai_prompt(report: AnalysisReport) -> str:
-    payload = json.dumps(dump_model(report), indent=2)
+    payload = json.dumps(_compact_privacy_safe_analysis_dict(report), indent=2)
     target_lufs = report.target_context.platform_target_lufs
     ceiling_dbtp = report.target_context.ceiling_dbtp
     skeleton = json.dumps(
-        {
-            "schema_version": "recipe.v1",
-            "rationale": "Concise mastering notes based on the analysis metrics.",
-            "chain": [
-                {
-                    "module": "pre_stage",
-                    "bypass": False,
-                    "params": {
-                        "gain_db": 0.0,
-                        "remove_dc": True,
-                        "hpf_hz": 25.0,
-                        "hpf_slope_db": 18,
-                    },
-                },
-                {
-                    "module": "eq",
-                    "bypass": False,
-                    "params": {
-                        "phase_mode": "minimum",
-                        "bands": [
-                            {
-                                "channel": "stereo",
-                                "type": "bell",
-                                "freq_hz": 250.0,
-                                "gain_db": -1.5,
-                                "q": 1.2,
-                                "dynamic_db": 0.0,
-                            }
-                        ],
-                    },
-                },
-                {
-                    "module": "bus_comp",
-                    "bypass": False,
-                    "params": {
-                        "threshold_db": -16.0,
-                        "ratio": 1.6,
-                        "attack_ms": 40.0,
-                        "release_ms": 180.0,
-                        "knee_db": 4.0,
-                        "sc_hpf_hz": 100.0,
-                        "makeup_db": 0.0,
-                        "mix": 1.0,
-                    },
-                },
-                {
-                    "module": "saturation",
-                    "bypass": True,
-                    "params": {
-                        "mode": "tape",
-                        "drive_db": 1.5,
-                        "mix": 0.25,
-                        "oversample": 4,
-                    },
-                },
-                {
-                    "module": "imager",
-                    "bypass": False,
-                    "params": {
-                        "mono_below_hz": 140.0,
-                        "mid_width": 1.0,
-                        "high_width": 1.05,
-                        "high_crossover_hz": 2000.0,
-                    },
-                },
-                {
-                    "module": "limiter",
-                    "bypass": False,
-                    "params": {
-                        "target_lufs": target_lufs,
-                        "ceiling_dbtp": ceiling_dbtp,
-                        "lookahead_ms": 2.0,
-                        "release_ms": 80.0,
-                        "oversample": 4,
-                    },
-                },
-            ],
-            "export": {
-                "format": "wav",
-                "sample_rate_hz": report.file.sample_rate_hz,
-                "bit_depth": 24,
-                "dither": "none",
-                "fade_in_ms": 10.0,
-                "fade_out_ms": 100.0,
-                "metadata": {
-                    "title": None,
-                    "artist": None,
-                    "album": None,
-                    "isrc": None,
-                },
-            },
-        },
+        _recipe_skeleton_dict(target_lufs, ceiling_dbtp, report.file.sample_rate_hz),
         indent=2,
     )
     ref_note = (
-        "- `target_context.reference_delta_db` is `ref - mix` per band in dB "
-        "(positive = boost toward reference, negative = cut toward reference); use musical EQ moves.\n"
+        "- `target_context.reference_delta_db` and `reference_intelligence` report `ref - mix` deltas "
+        "(positive = reference has more energy; treat as musical context, never blind 1:1 EQ curve matching).\n"
         if report.target_context.reference_delta_db
         else ""
     )
+
+    brief_lines: list[str] = []
+    if report.feasibility is not None:
+        f = report.feasibility
+        brief_lines.append(
+            f"- Feasibility ({f.classification}): gain req {f.required_loudness_gain_db:+.2f} dB, "
+            f"headroom {f.available_peak_headroom_db:+.2f} dB, est peak reduction ~{f.estimated_peak_reduction_db:.2f} dB "
+            f"(source PLR {f.source_plr_db:.1f} dB). {f.dynamics_tradeoff_summary}"
+        )
+    if report.musical_sections:
+        sec_str = "; ".join(
+            f"{s.section_id} ({s.start_sec:.1f}-{s.end_sec:.1f}s, {s.loudness_lufs:.1f} LUFS, "
+            f"crest {s.crest_factor_db:.1f} dB, width {s.stereo_width_ratio:.2f})"
+            for s in report.musical_sections[:6]
+        )
+        brief_lines.append(f"- Musical Sections ({len(report.musical_sections)}): {sec_str}")
+    if report.mastering_diagnostics:
+        diag_str = "; ".join(
+            f"[{d.severity.upper()} conf={d.confidence:.2f}] {d.finding_id}: {d.description}"
+            for d in report.mastering_diagnostics[:6]
+        )
+        brief_lines.append(f"- Key Diagnostics: {diag_str}")
+    if report.processor_guidance:
+        active_recs = [
+            f"{g.module}({g.action})"
+            for g in report.processor_guidance
+            if g.action != "bypass_recommended"
+        ]
+        bypass_recs = [g.module for g in report.processor_guidance if g.action == "bypass_recommended"]
+        brief_lines.append(
+            f"- Processor Guidance: engage [{', '.join(active_recs)}] | recommended bypass [{', '.join(bypass_recs)}]"
+        )
+
+    brief_block = ("MUSICAL INTELLIGENCE BRIEF:\n" + "\n".join(brief_lines) + "\n\n") if brief_lines else ""
+
     from mastercli.schemas.recipe import MasteringRecipe
+
     capability_schema = json.dumps(MasteringRecipe.model_json_schema(), separators=(",", ":"))
     return (
         "You are a senior mastering engineer. Analyze the `analysis.v1` JSON below and return ONLY "
@@ -274,12 +448,15 @@ def build_ai_prompt(report: AnalysisReport) -> str:
         "Rules:\n"
         "- Strict schema (`extra=\"forbid\"`): use ONLY keys supported by the authoritative schema; the skeleton is a minimal example.\n"
         "- Allowed module names: pre_stage, eq, bus_comp, saturation, imager, limiter, deesser, clipper, multiband, resonance, transient, upward_comp, exciter, low_end, spectral_balance, dynamic_stereo.\n"
-        "- Set `bypass: true` for any stage the song does not need.\n"
-        "- Place `limiter` last with `bypass: false` and `ceiling_dbtp <= -1.0`.\n"
+        "- Select processors strictly from measured evidence in `mastering_diagnostics` and `processor_guidance`; set `bypass: true` for unnecessary stages.\n"
+        "- Do not treat every spectral slope or genre label as a defect; preserve intentional section-to-section dynamic and stereo contrasts.\n"
+        "- Prefer dynamic EQ (`dynamic_db` on minimum-phase `bell` bands) before deep static EQ cuts for intermittent resonances or harsh surges.\n"
+        "- Preserve important percussive/musical transients; avoid redundant or conflicting processors.\n"
+        "- Place `limiter` last with `bypass: false` and `ceiling_dbtp <= -1.0`. Note: the local closed-loop optimizer adjusts only final limiter gain trim and codec ceiling headroom within `max_gr_db` and never alters upstream artistic stages.\n"
         "- Respect safe mastering bounds: EQ gain [-12, +12] dB (max 6 bands), comp ratio [1.0, 8.0], "
         "saturation drive [0, 12] dB, limiter ceiling [-3.0, -0.1] dBTP.\n"
         f"{ref_note}"
-        f"- Target integrated loudness: {target_lufs} LUFS.\n\n"
+        f"- Target integrated loudness: {target_lufs} LUFS. Explain active processor reasoning in `rationale`.\n\n"
         "Allowed enum values:\n"
         "- pre_stage.params.hpf_slope_db: 12 | 18 | 24\n"
         "- eq.params.phase_mode: \"minimum\" | \"linear\"\n"
@@ -291,6 +468,7 @@ def build_ai_prompt(report: AnalysisReport) -> str:
         "- export.format: \"wav\" | \"flac\" (legacy schema also lists aiff, mp3, aac; do not request them)\n"
         "- export.bit_depth: 16 | 24 | 32\n"
         "- export.dither: \"none\" | \"tpdf\"\n\n"
+        f"{brief_block}"
         f"RECIPE.V1 SKELETON (copy this structure and tune values):\n```json\n{skeleton}\n```\n\n"
         f"INPUT ANALYSIS:\n```json\n{payload}\n```\n\n"
         "OPTIONAL PROCESSORS: deesser, clipper, multiband, resonance, transient, upward_comp, exciter, low_end, spectral_balance, dynamic_stereo. "
@@ -361,16 +539,28 @@ def build_qc_report(
     )
 
 
+def _sanitize_qc_for_prompt(qc_dict: dict[str, Any]) -> dict[str, Any]:
+    """Redact local filesystem paths from `qc_delta.v1` before copying to external AI clipboard."""
+    clean = copy.deepcopy(qc_dict)
+    if clean.get("output_file"):
+        ext = Path(str(clean["output_file"])).suffix.lower() or ".wav"
+        clean["output_file"] = f"master_output{ext}"
+    for eng in clean.get("processing_engines") or []:
+        if isinstance(eng, dict) and eng.get("plugin_path"):
+            eng["plugin_path"] = None
+    return clean
+
+
 def build_pass2_qc_prompt(
     qc: QcReport | dict | str,
     previous_recipe: dict | None = None,
 ) -> str:
-    """Build an enriched Pass 2 AI refinement prompt from a `qc_delta.v1` report."""
+    """Build a self-contained, privacy-safe Pass 2 AI refinement prompt from `qc_delta.v1`."""
     if isinstance(qc, QcReport):
-        qc_dict = dump_model(qc)
+        raw_qc_dict = dump_model(qc)
     elif isinstance(qc, str):
         try:
-            qc_dict = json.loads(qc)
+            raw_qc_dict = json.loads(qc)
         except Exception:
             return (
                 "Here is the Pass 1 post-master QC report. Please adjust the previous recipe.v1 JSON "
@@ -378,13 +568,17 @@ def build_pass2_qc_prompt(
                 f"```json\n{qc}\n```"
             )
     else:
-        qc_dict = dict(qc)
+        raw_qc_dict = dict(qc)
+
+    qc_dict = _sanitize_qc_for_prompt(raw_qc_dict)
+    target_lufs = float(qc_dict.get("target_lufs", -14.0))
+    ceiling_dbtp = float(qc_dict.get("ceiling_dbtp", -1.0))
 
     summary_lines: list[str] = [
         f"- Overall QC Status: {qc_dict.get('status', 'UNKNOWN')}",
-        f"- Loudness: target {qc_dict.get('target_lufs')} LUFS | actual {qc_dict.get('actual_lufs')} LUFS "
+        f"- Loudness: target {target_lufs} LUFS | actual {qc_dict.get('actual_lufs')} LUFS "
         f"(delta {qc_dict.get('lufs_delta_lu', 0.0):+.2f} LU)",
-        f"- True Peak: requested ceiling {qc_dict.get('ceiling_dbtp')} dBTP | "
+        f"- True Peak: requested ceiling {ceiling_dbtp} dBTP | "
         f"actual exported {qc_dict.get('actual_true_peak_dbtp')} dBTP",
     ]
 
@@ -392,21 +586,31 @@ def build_pass2_qc_prompt(
     if opt:
         summary_lines.append(
             f"- Closed-Loop Optimizer: {opt.get('iterations_run', 1)} iteration(s), "
-            f"converged={opt.get('converged')}, effective ceiling={opt.get('effective_ceiling_dbtp')} dBTP, "
+            f"converged={opt.get('converged')}, codec_status={opt.get('codec_status', 'NOT_RUN')}, "
+            f"effective ceiling={opt.get('effective_ceiling_dbtp')} dBTP, "
             f"gain trim={opt.get('applied_gain_offset_db', 0.0):+.2f} dB ({opt.get('stop_reason', '')})"
         )
         if opt.get("transparent_limit_reached") and not opt.get("loudness_target_reached"):
             summary_lines.append(
                 "- Transparency Constraint Hit: Limiter alone could not push louder without exceeding dynamic/GR "
-                "guardrails. If closer target loudness is needed, shape crest factor or excess sub-bass upstream "
-                "(e.g., gentle pre_stage HPF, subtle bus_comp/multiband/clipper, or taming resonant peaks) rather "
-                "than forcing excessive final limiting."
+                "guardrails. Shape crest factor or excess sub-bass upstream (e.g., gentle pre_stage HPF, subtle "
+                "bus_comp/multiband/clipper, or dynamic EQ) rather than forcing excessive final limiting."
             )
         if (opt.get("effective_ceiling_dbtp") or -1.0) < (opt.get("requested_ceiling_dbtp") or -1.0) - 0.01:
             summary_lines.append(
                 f"- Codec Headroom Note: Optimizer lowered ceiling to {opt.get('effective_ceiling_dbtp')} dBTP "
                 "to prevent AAC/MP3 peak overshoot; keep `ceiling_dbtp` at or below this value."
             )
+
+    sec_qc = qc_dict.get("section_qc") or {}
+    if sec_qc:
+        summary_lines.append(
+            f"- Section-Aware Contrast: source {sec_qc.get('source_contrast_lu', 0.0):.2f} LU -> "
+            f"master {sec_qc.get('master_contrast_lu', 0.0):.2f} LU "
+            f"(delta {sec_qc.get('contrast_delta_lu', 0.0):+.2f} LU)"
+        )
+        for s_issue in sec_qc.get("flagged_issues") or []:
+            summary_lines.append(f"  * [SECTION QC] {s_issue}")
 
     dyn = qc_dict.get("dynamics_and_artifacts") or {}
     indicators = dyn.get("indicators") or []
@@ -421,21 +625,37 @@ def build_pass2_qc_prompt(
         for item in unresolved:
             summary_lines.append(f"  * {item}")
 
-    recipe_ref = previous_recipe or qc_dict.get("requested_recipe") or qc_dict.get("effective_recipe")
-    recipe_section = (
-        f"\nPREVIOUS RECIPE.V1:\n```json\n{json.dumps(recipe_ref, indent=2)}\n```\n"
-        if recipe_ref is not None
-        else ""
+    recipe_ref = copy.deepcopy(previous_recipe or qc_dict.get("requested_recipe") or qc_dict.get("effective_recipe"))
+    if isinstance(recipe_ref, dict) and isinstance(recipe_ref.get("export"), dict):
+        meta = recipe_ref["export"].get("metadata")
+        if isinstance(meta, dict):
+            # Avoid leaking unintended metadata strings unless user edits them locally
+            pass
+
+    sr_hz = int((qc_dict.get("effective_parameters") or {}).get("sample_rate_hz", 48000))
+    skeleton_block = (
+        f"\nRECIPE.V1 SKELETON:\n```json\n{json.dumps(_recipe_skeleton_dict(target_lufs, ceiling_dbtp, sr_hz), indent=2)}\n```\n"
+        if recipe_ref is None
+        else f"\nPREVIOUS RECIPE.V1:\n```json\n{json.dumps(recipe_ref, indent=2)}\n```\n"
     )
 
+    from mastercli.schemas.recipe import MasteringRecipe
+
+    capability_schema = json.dumps(MasteringRecipe.model_json_schema(), separators=(",", ":"))
     qc_json_str = json.dumps(qc_dict, indent=2)
     digest = "\n".join(summary_lines)
     return (
         "You are a senior mastering engineer performing Pass 2 refinement. Review the Pass 1 post-master "
-        "`qc_delta.v1` report and closed-loop optimization summary below, refine the `recipe.v1` upstream "
-        "processing to resolve any remaining tonal, dynamic, stereo, or headroom issues, and return ONLY a "
-        "valid `recipe.v1` JSON object (strict `extra=\"forbid\"`, `limiter` last with `bypass: false`).\n\n"
+        "`qc_delta.v1` report, section-aware QC findings, and closed-loop optimization summary below, refine "
+        "the `recipe.v1` upstream processing to resolve any remaining tonal, dynamic, section-contrast, stereo, "
+        "or headroom issues, and return ONLY a valid `recipe.v1` JSON object (strict `extra=\"forbid\"`, "
+        "`limiter` last with `bypass: false`).\n\n"
+        "Contract bounds: allowed modules = pre_stage, eq, bus_comp, saturation, imager, limiter, deesser, clipper, "
+        "multiband, resonance, transient, upward_comp, exciter, low_end, spectral_balance, dynamic_stereo. "
+        "EQ gain [-12, +12] dB (max 6 bands, dynamic_db only on minimum-phase bell), comp ratio [1.0, 8.0], "
+        "saturation drive [0, 12] dB, limiter ceiling [-3.0, -0.1] dBTP, export format \"wav\" | \"flac\".\n\n"
         f"PASS 1 ENGINEERING SUMMARY:\n{digest}\n"
-        f"{recipe_section}\n"
-        f"PASS 1 QC REPORT (`qc_delta.v1`):\n```json\n{qc_json_str}\n```"
+        f"{skeleton_block}\n"
+        f"PASS 1 QC REPORT (`qc_delta.v1`):\n```json\n{qc_json_str}\n```\n\n"
+        f"FULL RECIPE SCHEMA:\n{capability_schema}"
     )

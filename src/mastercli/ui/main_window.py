@@ -356,9 +356,11 @@ class MainWindow(QMainWindow):
         env.insert("PYTHONPATH", f"{src_root}{os.pathsep}{existing_py}" if existing_py else src_root)
         self.process.setProcessEnvironment(env)
         pending = bytearray()
+        saw_terminal_event = False
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
 
         def handle_stdout() -> None:
+            nonlocal saw_terminal_event
             if not self.process:
                 return
             pending.extend(bytes(self.process.readAllStandardOutput()))
@@ -377,14 +379,30 @@ class MainWindow(QMainWindow):
                     self.progress.setValue(int(msg.get("pct", 0)))
                     self.progress.setFormat(msg.get("message", "Working..."))
                 elif msg.get("event") == "result":
+                    saw_terminal_event = True
                     on_result(msg)
                 elif msg.get("event") == "error":
+                    saw_terminal_event = True
                     self.last_error_text = msg.get("message", "Unknown worker error")
                     self.error_label.setText(self.last_error_text)
                     self.error_bar.setVisible(True)
 
-        def handle_finished() -> None:
+        def handle_finished(exit_code: int = 0, exit_status: QProcess.ExitStatus = QProcess.ExitStatus.NormalExit) -> None:
             handle_stdout()
+            is_crash = (
+                exit_status == QProcess.ExitStatus.CrashExit
+                or exit_code < 0
+                or exit_code >= 0x80000000
+                or (exit_code != 0 and not saw_terminal_event)
+            )
+            if is_crash and args and args[0] == "master" and "--no-vst3" not in args:
+                retry_args = [*args, "--no-vst3", "--vst3-crash-recovered"]
+                self._start_worker(retry_args, on_result)
+                return
+            if is_crash and not saw_terminal_event:
+                self.last_error_text = f"Worker subprocess terminated unexpectedly (exit code {exit_code})."
+                self.error_label.setText(self.last_error_text)
+                self.error_bar.setVisible(True)
             self.progress.setVisible(False)
             self.output_path_edit.setVisible(True)
             self._update_button_states()

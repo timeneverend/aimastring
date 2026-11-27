@@ -1,42 +1,34 @@
-# Data Contracts (`analysis.v1`, `recipe.v1`, `qc_delta.v1`)
+# Data Contracts (`analysis.v1`, `recipe.v1`, `qc_delta.v1`, `album_qc.v1`)
 
-All contracts are enforced with **Pydantic v2** (`StrictModel`: `extra="forbid"`, `allow_inf_nan=False`).
+All Pydantic contracts inherit `StrictModel` (`extra="forbid"`, `allow_inf_nan=False`). All newly added intelligence and QC fields have defaults (`None` or empty collections) for 100% backward compatibility with legacy payloads.
 
-## 1. `analysis.v1` (CLI -> AI Chat)
-Contains file metadata, ITU-R BS.1770 loudness metrics (`integrated_lufs`, `short_term_max_lufs`, `momentary_max_lufs`, `lra_lu`, `sample_peak_dbfs`, `true_peak_dbtp`, `crest_factor_db`), stereo metrics (`phase_correlation_avg`, `phase_correlation_min`, `low_end_below_180hz_corr`, `mono_sum_loss_db`, `lr_balance_db`), 8-band spectrum relative to mean, pre-flight diagnostics (`hard_clipped_samples`, `dc_offset`, `mains_hum_detected_hz`, `suspected_lossy_source`, `hf_cutoff_hz`), and `target_context` (`genre`, `platform_target_lufs`, `ceiling_dbtp`, and optional `reference_delta_db`).
+## 1. `analysis.v1` (`schemas/analysis.py`, `schemas/intelligence.py`)
+### Core Legacy Fields (Always Populated)
+- `file` (`FileInfo`), `loudness` (`LoudnessMetrics`), `stereo` (`StereoMetrics`), `spectrum_db_rel_mean` (`SpectrumBands`: 8 bands), `diagnostics` (`DiagnosticsInfo`), `target_context` (`TargetContext`, including optional 8-band `reference_delta_db`).
 
-- **`target_context.reference_delta_db`**: Populated when `analyze --ref <ref.wav>` (or the optional Reference WAV picker in Row 1 of the UI) is provided. Contains an 8-band `ref - mix` spectral balance delta in dB (`sub_20_60` through `air_12k_20k`), normalized to each track's mean spectrum so overall loudness differences cancel out. Positive values indicate the reference has more energy in that band (boost direction); negative values indicate excess energy in the input mix (cut direction).
+### Extended Musical Intelligence Fields (Implemented)
+- `source_fingerprint` (`SourceFingerprint`): `sha256`, `sample_rate_hz`, `channels`, `num_samples`, `duration_sec`, `analyzer_version`.
+- `loudness_distribution` (`LoudnessDistribution`): `plr_db`, `psr_db`, short-term percentiles (`p10..p95`), momentary percentiles (`p50`, `p95`), 400ms crest percentiles (`p10`, `p50`, `p90`), `active_frame_ratio`.
+- `transients` (`TransientAnalysis`): Loudness-invariant `transient_punch_db`, `transient_crest_p50_db`, `transient_density_per_sec`, `percussive_activity_ratio`, and `low/mid/high_band_crest_db`.
+- `spectral_intelligence` (`SpectralIntelligence`):
+  - `third_octave_31_bands` (`list[ThirdOctaveBandValue]`): ISO 31-band 1/3-octave centers (`20 Hz..20 kHz`) with `available: bool`, `rel_db`, and Parseval `abs_dbfs` (`None` when unavailable due to Nyquist or clip duration, listed in `unavailable_bands_hz`).
+  - `smoothed_curve_hz` & `smoothed_curve_rel_db` (48-pt log profile; omitted in external AI clipboard copy for compactness).
+  - `left_8band_rel_db`, `right_8band_rel_db`, `mid_8band_dbfs`, `side_8band_dbfs`, `side_to_mid_8band_db`.
+  - `band_stereo` (`list[BandStereoMetrics]`): 5-band frequency-dependent phase correlation, mono loss, side/mid ratio, and L/R balance.
+  - `spectral_centroid_hz`, `spectral_rolloff_85_hz`, `spectral_rolloff_95_hz`, `spectral_flux_mean`, `spectral_flux_p95`, `band_energy_distributions`, `band_crest_factors_db`, and `resonances` (`list[ResonanceIndicator]`: `freq_hz`, `prominence_db`, `estimated_q`, `persistence_ratio`, `confidence`, `channel_focus`).
+- `musical_sections` (`list[MusicalSectionProfile]`): `section_id` (neutral labels by default), `start_sec`, `end_sec`, `duration_sec`, cautious `probable_role` + `role_confidence`, `is_silent`, `loudness_lufs`, `relative_energy_lu`, `sample_peak_dbfs`, `true_peak_dbtp`, `crest_factor_db`, `transient_punch_db`, `transient_density_per_sec`, `spectrum_8band_rel_db`, `spectral_delta_vs_track_db`, `phase_correlation`, `mono_sum_loss_db`, `stereo_width_ratio`.
+- `mastering_diagnostics` (`list[MasteringDiagnostic]`): Evidence-backed findings across `low_end`, `midrange`, `high_frequency`, `dynamics`, and `stereo` with `severity`, `confidence`, `supporting_measurements`, `frequency_range_hz`, `time_ranges_sec`, `recommended_processors`, `potential_risks`, and `better_in_mix`.
+- `processor_guidance` (`list[ProcessorGuidanceItem]`): Covers all 16 supported `recipe.v1` modules (`engage_corrective`, `engage_creative`, `bypass_recommended`, `mandatory_safety`) with `conflicts_with` and `tradeoffs`.
+- `feasibility` (`MasteringFeasibility`): Pre-render technical loudness/headroom estimate (`transparent`, `moderate_limiting`, `challenging_needs_crest_control`, `unlikely_transparent`, `not_applicable_silent`), `conservative_alternative_target_lufs`, `confidence`, and explicit non-guarantee `limitations`.
+- `reference_intelligence` (`ReferenceIntelligence`, populated when `--ref` is supplied): 8-band & 31-band deltas, dynamics/transient/stereo/band-correlation/distribution deltas, matched `high_energy_region_comparison` & `low_energy_region_comparison`, `structural_similarity_confidence`, `cautions`, and `limitations`.
 
-## 2. `recipe.v1` (AI Chat -> CLI)
-Ordered `chain` of modules (`pre_stage`, `eq`, `bus_comp`, `saturation`, `imager`, `limiter`, plus optional `deesser`, `clipper`, `multiband`, `resonance`, `transient`, `upward_comp`, `exciter`, `low_end`, `spectral_balance`, `dynamic_stereo`) with `"bypass": bool` and typed `params`, plus `export` settings (`format`, `sample_rate_hz`, `bit_depth`, `dither`, `fade_in_ms`, `fade_out_ms`, `metadata`).
+## 2. `recipe.v1` (`schemas/recipe.py`, `schemas/effects.py`)
+Ordered `chain` (max 24 stages) of supported modules: `pre_stage`, `eq`, `bus_comp`, `saturation`, `imager`, `limiter` (**always enforced active & last**), plus optional `deesser`, `clipper`, `multiband`, `resonance`, `transient`, `upward_comp`, `exciter`, `low_end`, `spectral_balance`, `dynamic_stereo`.
 
-### Clamping Guardrails (`guardrails/sanitizer.py`)
-- `pre_stage`: `gain_db` in `[-18, +12]`, `hpf_hz` in `[0, 60]`
-- `eq`: max `6` bands, `freq_hz` in `[20, 20000]`, `gain_db` in `[-12, +12]`, `q` in `[0.2, 12.0]`, `dynamic_db` in `[-6, +6]` (minimum-phase bell bands only)
-- `bus_comp`: `threshold_db` in `[-36, 0]`, `ratio` in `[1.0, 8.0]`, `attack_ms` in `[1, 150]`, `release_ms` in `[10, 1000]`, `knee_db` in `[0, 12]`, `sc_hpf_hz` in `[0, 500]`, `max_gr_db` in `[0, 12]`, `mix` in `[0, 1]`
-- `saturation`: `drive_db` in `[0, 12]`, `mix` in `[0, 1]`, `oversample` in `{2, 4, 8}`
-- `imager`: `mono_below_hz` in `[60, 250]`, `mid_width` & `high_width` in `[0.5, 1.5]`, `low_width` in `[0, 1.5]`, `high_crossover_hz` in `[500, 10000]`
-- `limiter`: `target_lufs` in `[-24, -6]`, `ceiling_dbtp` in `[-3.0, -0.1]`, `lookahead_ms` in `[0.5, 10.0]`, `release_ms` in `[10, 500]`, `max_gr_db` in `[0, 12]`, `oversample` in `{4, 8}`; **always enforced as final active stage**.
-- Optional modules (`schemas/effects.py`): strictly bounded via Pydantic `Field(ge=..., le=...)`; max 24 total chain stages; unknown keys and `NaN`/`Inf` values are rejected.
+## 3. `qc_delta.v1` (`schemas/qc.py`, `schemas/intelligence.py`)
+- Core summary (`status`, `target_lufs`, `actual_lufs`, `lufs_delta_lu`, `ceiling_dbtp`, `actual_true_peak_dbtp`, `lra_lu`, `phase_correlation_avg`, `mono_sum_loss_db`, `platform_offsets_db`, `codec_check`, `warnings`, `output_file`).
+- Provenance & Engines: `source_fingerprint`, `requested_recipe`, `effective_recipe`, `effective_parameters`, and `processing_engines` (`StageEngineInfo` including `fallback_type`: `"none" | "python_exception" | "native_crash" | "init_error"`).
+- Optimization & Verification: `before_after` (`BeforeAfterComparison`), `optimization` (`OptimizationSummary` with `codec_verified: bool` and `codec_status: "PASS" | "WARN" | "SKIPPED" | "NOT_RUN"`), `dynamics_and_artifacts` (`DynamicsAndArtifactsReport`), `final_verification` (`FinalVerificationReport` with `independently_reverified: bool`), `section_qc` (`SectionQcSummary`: source-aligned per-section deltas, per-section limiter GR, macro-contrast delta, and `flagged_issues` without any single numerical quality score), and `unresolved_issues`.
 
-## 3. `qc_delta.v1` (Post-Master QC & Closed-Loop Optimization Report)
-Defined in `src/mastercli/schemas/qc.py` (`QcReport`). All extended fields default cleanly so minimal legacy `qc_delta.v1` payloads remain 100% valid:
-
-- **Core Summary Metrics**:
-  - `status` (`"PASS" | "WARN" | "FAIL"`), `target_lufs`, `actual_lufs`, `lufs_delta_lu`, `ceiling_dbtp`, `actual_true_peak_dbtp`, `lra_lu`, `phase_correlation_avg`, `mono_sum_loss_db`, `platform_offsets_db`, `codec_check` (`CodecCheckResult`), `warnings`, `output_file`.
-- **Recipe & Parameter Provenance**:
-  - `requested_recipe`: Exact input `recipe.v1` dictionary before sanitizer/optimizer adjustments.
-  - `effective_recipe`: Effective `recipe.v1` dictionary reflecting sanitized stages and effective limiter ceiling.
-  - `effective_parameters`: Summary of effective runtime parameters (`limiter_gain_offset_db`, `limiter_input_gain_db`, `effective_ceiling_dbtp`, `export_trim_applied_db`, sample rate, bit depth, dither, and active stage/engine list).
-  - `processing_engines` (`list[StageEngineInfo]`): Per-stage `requested_engine`, `effective_engine` (`"Built-in"`, `"VST3"`, `"Bypassed"`), `plugin_name`, `plugin_path`, `fallback_used`, and `fallback_reason`.
-- **Before / After Measurements (`before_after: BeforeAfterComparison`)**:
-  - Full `source`, `pre_limiter`, and `master` measurements (loudness, stereo, 8-band spectrum, diagnostics) plus `deltas` (`integrated_lufs_lu`, `true_peak_db`, `crest_factor_db`, `lra_lu`, `phase_correlation_avg`, `mono_sum_loss_db`).
-  - `source_measurements` & `stage_measurements` (also written to `<stem>.stages.json`).
-- **Closed-Loop Optimization Audit (`optimization: OptimizationSummary`)**:
-  - `enabled`, `converged`, `loudness_target_reached`, `transparent_limit_reached`, `true_peak_safe`, `codec_safe`, `iterations_run`, `max_iterations`, `selected_iteration`, `stop_reason`, `applied_gain_offset_db`, `requested_ceiling_dbtp`, `effective_ceiling_dbtp`.
-  - `iteration_history` (`list[OptimizationIteration]`): Per-candidate parameters, LUFS, 3-stage True Peaks (`post_dsp`, `post_src`, `exported`), limiter GR, crest factor, LRA, codec peaks, validity, and objective score.
-  - `applied_corrections` (`list[AppliedCorrection]`), `correction_reasons`, and `unresolved_issues`.
-- **Dynamics & Artifact Protection (`dynamics_and_artifacts: DynamicsAndArtifactsReport`)**:
-  - Quantitative measurements (`limiter_max_gr_db`, `limiter_p95_gr_db`, `limiter_mean_gr_db`, `limiter_active_ratio`, `crest_factor_*_db`, `lra_*_lu`, loudness-invariant `transient_*_db`, stereo correlation/mono loss/balance, hard-clipped sample counts, `all_finite`, 8-band `spectral_band_deltas_db`, `max_abs_spectral_deviation_db`) and objective `indicators` (`list[TechnicalIndicator]`, explicitly framed as technical measurements rather than artistic judgments).
-- **Final Export Verification (`final_verification: FinalVerificationReport`)**:
-  - Confirms `verified`, `all_finite`, `no_unexpected_clipping`, `post_dsp_true_peak_dbtp`, `post_src_true_peak_dbtp`, re-loaded `exported_true_peak_dbtp`, `exported_sample_peak_dbfs`, `ceiling_headroom_db`, `export_trim_applied_db`, `sample_rate_hz`, `bit_depth`, and `codec_verification_status`.
+## 4. `album_qc.v1` (`workflow/batch.py`)
+Written to `album_qc_summary.json` by `mastercli batch`. Preserves `tracks` list (including `loudness_offset_lu`) and adds `cohesion` (`mode: "diagnostic_advisory"`, `album_statistics`, `intentional_offsets_lu`, `per_track_cohesion`, `consistency_findings`, `outlier_track_numbers`, `suggested_corrective_actions`, `confidence`, `limitations`).

@@ -4,10 +4,14 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
+
+import numpy as np
 
 from mastercli.core.engine import run_mastering_chain
 from mastercli.guardrails.sanitizer import sanitize_recipe_text
+from mastercli.io.loader import load_audio
+from mastercli.metering.spectral import BROAD_8_BANDS, compute_loudness_distribution, compute_transient_analysis
 from mastercli.schemas.album import AlbumManifest, AlbumTrackEntry
 from mastercli.schemas.compat import dump_model, validate_model
 from mastercli.schemas.qc import QcReport
@@ -25,6 +29,7 @@ class BatchTrackResult:
     input_path: Path
     output_path: Path
     target_lufs: float
+    loudness_offset_lu: float
     qc: QcReport
 
 
@@ -36,6 +41,7 @@ class BatchAlbumResult:
     cue_path: Path
     summary_path: Path
     tracks: list[BatchTrackResult] = field(default_factory=list)
+    cohesion: dict[str, Any] = field(default_factory=dict)
 
 
 def _safe_filename(name: str) -> str:
@@ -143,14 +149,12 @@ def _build_track_recipe(
             ],
         )
 
-    # Apply sequenced loudness alignment to final limiter
     for mod in recipe.chain:
         if mod.module == "limiter":
             mod.bypass = False
             mod.params.target_lufs = aligned_lufs
             mod.params.ceiling_dbtp = manifest.ceiling_dbtp
 
-    # Apply album/track head & tail fades, format, and release metadata
     recipe.export = ExportSettings(
         format=manifest.export_format,
         sample_rate_hz=manifest.sample_rate_hz,
@@ -168,6 +172,302 @@ def _build_track_recipe(
     return recipe
 
 
+def _series_stats(values: list[float]) -> dict[str, float]:
+    if not values:
+        return {"median": 0.0, "mean": 0.0, "std": 0.0, "mad": 0.0, "min": 0.0, "max": 0.0}
+    arr = np.asarray(values, dtype=np.float64)
+    med = float(np.median(arr))
+    mad = float(np.median(np.abs(arr - med)))
+    return {
+        "median": round(med, 2),
+        "mean": round(float(np.mean(arr)), 2),
+        "std": round(float(np.std(arr)), 2),
+        "mad": round(mad, 2),
+        "min": round(float(np.min(arr)), 2),
+        "max": round(float(np.max(arr)), 2),
+    }
+
+
+def analyze_album_cohesion(
+    manifest: AlbumManifest,
+    tracks: list[BatchTrackResult],
+) -> dict[str, Any]:
+    """Evaluate cross-track loudness, tonal, dynamic, transient, stereo, and codec cohesion across an album."""
+    raw_rows: list[dict[str, Any]] = []
+
+    for tr in tracks:
+        loaded = load_audio(tr.output_path)
+        audio = loaded.data
+        sr = loaded.sample_rate
+
+        ba_master = (tr.qc.before_after.master if tr.qc.before_after is not None else {}) or {}
+        loud_m = ba_master.get("loudness") or {
+            "integrated_lufs": tr.qc.actual_lufs,
+            "short_term_max_lufs": tr.qc.actual_lufs,
+            "momentary_max_lufs": tr.qc.actual_lufs,
+            "lra_lu": tr.qc.lra_lu,
+            "sample_peak_dbfs": tr.qc.actual_true_peak_dbtp,
+            "true_peak_dbtp": tr.qc.actual_true_peak_dbtp,
+            "crest_factor_db": tr.qc.dynamics_and_artifacts.crest_factor_master_db if tr.qc.dynamics_and_artifacts else 10.0,
+        }
+        spec_m: dict[str, float] = ba_master.get("spectrum_db_rel_mean") or {}
+        if not spec_m:
+            from mastercli.workflow.ref_match import compute_band_spectrum_rel_mean
+
+            spec_m = compute_band_spectrum_rel_mean(audio, sr)
+
+        loud_dist = compute_loudness_distribution(audio, sr, loud_m)
+        trans = compute_transient_analysis(audio, sr, band_crests={"low_20_200": 0.0, "mid_200_3k": 0.0, "high_3k_20k": 0.0})
+
+        mid = 0.5 * (audio[:, 0] + audio[:, 1])
+        side = 0.5 * (audio[:, 0] - audio[:, 1])
+        width_ratio = round(float(np.linalg.norm(side) / (np.linalg.norm(mid) + 1e-12)), 3)
+
+        low_energy = round(0.5 * (float(spec_m.get("sub_20_60", 0.0)) + float(spec_m.get("bass_60_150", 0.0))), 2)
+        high_energy = round(0.5 * (float(spec_m.get("presence_3k_6k", 0.0)) + float(spec_m.get("brilliance_6k_12k", 0.0))), 2)
+        tonal_tilt = round(high_energy - low_energy, 2)
+
+        codec_status = tr.qc.codec_check.status if tr.qc.codec_check is not None else "NOT_RUN"
+        residual_lu = round(tr.qc.actual_lufs - tr.target_lufs, 2)
+
+        raw_rows.append(
+            {
+                "track_number": tr.track_number,
+                "title": tr.title,
+                "target_lufs": tr.target_lufs,
+                "intentional_loudness_offset_lu": tr.loudness_offset_lu,
+                "actual_lufs": tr.qc.actual_lufs,
+                "residual_loudness_deviation_lu": residual_lu,
+                "short_term_p10_p90_spread_lu": round(loud_dist.short_term_p90_lufs - loud_dist.short_term_p10_lufs, 2),
+                "plr_db": loud_dist.plr_db,
+                "crest_factor_db": float(loud_m["crest_factor_db"]),
+                "lra_lu": tr.qc.lra_lu,
+                "transient_punch_db": trans.transient_punch_db,
+                "transient_density_per_sec": trans.transient_density_per_sec,
+                "spectrum_8band_rel_db": {k: round(float(spec_m.get(k, 0.0)), 2) for k in BROAD_8_BANDS},
+                "low_end_rel_db": low_energy,
+                "high_presence_rel_db": high_energy,
+                "tonal_tilt_high_minus_low_db": tonal_tilt,
+                "stereo_width_ratio": width_ratio,
+                "phase_correlation_avg": tr.qc.phase_correlation_avg,
+                "mono_sum_loss_db": tr.qc.mono_sum_loss_db,
+                "codec_status": codec_status,
+            }
+        )
+
+    n_tracks = len(raw_rows)
+    album_spec_median = {
+        b: round(float(np.median([r["spectrum_8band_rel_db"][b] for r in raw_rows])), 2) if raw_rows else 0.0
+        for b in BROAD_8_BANDS
+    }
+
+    stats = {
+        "track_count": n_tracks,
+        "actual_lufs": _series_stats([r["actual_lufs"] for r in raw_rows]),
+        "residual_loudness_deviation_lu": _series_stats([r["residual_loudness_deviation_lu"] for r in raw_rows]),
+        "crest_factor_db": _series_stats([r["crest_factor_db"] for r in raw_rows]),
+        "lra_lu": _series_stats([r["lra_lu"] for r in raw_rows]),
+        "transient_punch_db": _series_stats([r["transient_punch_db"] for r in raw_rows]),
+        "low_end_rel_db": _series_stats([r["low_end_rel_db"] for r in raw_rows]),
+        "tonal_tilt_db": _series_stats([r["tonal_tilt_high_minus_low_db"] for r in raw_rows]),
+        "stereo_width_ratio": _series_stats([r["stereo_width_ratio"] for r in raw_rows]),
+        "mono_sum_loss_db": _series_stats([r["mono_sum_loss_db"] for r in raw_rows]),
+        "album_median_8band_rel_db": album_spec_median,
+        "codec_status_counts": {
+            st: sum(1 for r in raw_rows if r["codec_status"] == st)
+            for st in ("PASS", "WARN", "SKIPPED", "NOT_RUN")
+        },
+    }
+
+    med_crest = stats["crest_factor_db"]["median"]
+    mad_crest = max(1.0, stats["crest_factor_db"]["mad"])
+    med_lra = stats["lra_lu"]["median"]
+    med_punch = stats["transient_punch_db"]["median"]
+    med_low = stats["low_end_rel_db"]["median"]
+    mad_low = max(1.0, stats["low_end_rel_db"]["mad"])
+    med_tilt = stats["tonal_tilt_db"]["median"]
+    mad_tilt = max(1.2, stats["tonal_tilt_db"]["mad"])
+    med_width = stats["stereo_width_ratio"]["median"]
+
+    per_track_cohesion: list[dict[str, Any]] = []
+    consistency_findings: list[dict[str, Any]] = []
+    suggested_actions: list[str] = []
+
+    for r in raw_rows:
+        tnum = r["track_number"]
+        title = r["title"]
+        rel_8band = {
+            b: round(r["spectrum_8band_rel_db"][b] - album_spec_median[b], 2)
+            for b in BROAD_8_BANDS
+        }
+        crest_diff = round(r["crest_factor_db"] - med_crest, 2)
+        lra_diff = round(r["lra_lu"] - med_lra, 2)
+        punch_diff = round(r["transient_punch_db"] - med_punch, 2)
+        low_diff = round(r["low_end_rel_db"] - med_low, 2)
+        tilt_diff = round(r["tonal_tilt_high_minus_low_db"] - med_tilt, 2)
+        width_diff = round(r["stereo_width_ratio"] - med_width, 3)
+
+        flags: list[str] = []
+
+        # 1. Unintentional loudness deviation (explicitly respects intentional `loudness_offset_lu`!)
+        if abs(r["residual_loudness_deviation_lu"]) > 0.85:
+            flags.append("unintentional_loudness_deviation")
+            consistency_findings.append(
+                {
+                    "track_number": tnum,
+                    "title": title,
+                    "type": "unintentional_loudness_deviation",
+                    "severity": "moderate" if abs(r["residual_loudness_deviation_lu"]) > 1.5 else "advisory",
+                    "detail": (
+                        f"Track {tnum:02d} ('{title}') missed its offset-adjusted target {r['target_lufs']:.2f} LUFS "
+                        f"(offset {r['intentional_loudness_offset_lu']:+.2f} LU) by {r['residual_loudness_deviation_lu']:+.2f} LU."
+                    ),
+                }
+            )
+            suggested_actions.append(
+                f"Track {tnum:02d} ('{title}'): inspect crest/sub-bass headroom or adjust track recipe to align within +/-0.8 LU of {r['target_lufs']:.1f} LUFS."
+            )
+
+        # 2. Tonal tilt / low-end outlier (only when >= 2 tracks; higher confidence when >= 3 tracks)
+        if n_tracks >= 2:
+            low_thresh = max(3.5, 3.0 * mad_low) if n_tracks >= 3 else 4.5
+            tilt_thresh = max(4.5, 3.0 * mad_tilt) if n_tracks >= 3 else 6.0
+            if abs(low_diff) >= low_thresh:
+                flags.append("low_end_tonal_outlier")
+                direction = "heavier" if low_diff > 0 else "leaner"
+                consistency_findings.append(
+                    {
+                        "track_number": tnum,
+                        "title": title,
+                        "type": "low_end_tonal_outlier",
+                        "severity": "advisory",
+                        "detail": (
+                            f"Track {tnum:02d} ('{title}') low-end balance is {low_diff:+.2f} dB ({direction}) "
+                            "relative to album median; verify transition continuity."
+                        ),
+                    }
+                )
+                suggested_actions.append(
+                    f"Track {tnum:02d} ('{title}'): review 20-150 Hz EQ shelf/bell (+/-1-2 dB) if low-end shift is unintentional."
+                )
+            elif abs(tilt_diff) >= tilt_thresh:
+                flags.append("brightness_tilt_outlier")
+                direction = "brighter" if tilt_diff > 0 else "darker"
+                consistency_findings.append(
+                    {
+                        "track_number": tnum,
+                        "title": title,
+                        "type": "brightness_tilt_outlier",
+                        "severity": "advisory",
+                        "detail": (
+                            f"Track {tnum:02d} ('{title}') spectral tilt is {tilt_diff:+.2f} dB ({direction}) "
+                            "relative to album median."
+                        ),
+                    }
+                )
+                suggested_actions.append(
+                    f"Track {tnum:02d} ('{title}'): check high-mid/air balance relative to neighboring album tracks."
+                )
+
+            # 3. Crest / dynamics outlier (ignore gentle acoustic ballads that intentionally carry negative loudness offset)
+            crest_thresh = max(3.8, 3.0 * mad_crest) if n_tracks >= 3 else 4.5
+            if abs(crest_diff) >= crest_thresh and abs(r["intentional_loudness_offset_lu"]) < 1.5:
+                flags.append("dynamics_crest_outlier")
+                consistency_findings.append(
+                    {
+                        "track_number": tnum,
+                        "title": title,
+                        "type": "dynamics_crest_outlier",
+                        "severity": "advisory",
+                        "detail": (
+                            f"Track {tnum:02d} ('{title}') crest factor ({r['crest_factor_db']:.1f} dB) differs by "
+                            f"{crest_diff:+.2f} dB from album median ({med_crest:.1f} dB)."
+                        ),
+                    }
+                )
+                suggested_actions.append(
+                    f"Track {tnum:02d} ('{title}'): compare punch and bus compression/limiter density against adjacent tracks."
+                )
+
+            # 4. Stereo width outlier
+            if abs(width_diff) >= 0.35:
+                flags.append("stereo_width_outlier")
+                consistency_findings.append(
+                    {
+                        "track_number": tnum,
+                        "title": title,
+                        "type": "stereo_width_outlier",
+                        "severity": "info",
+                        "detail": (
+                            f"Track {tnum:02d} ('{title}') stereo width ratio ({r['stereo_width_ratio']:.2f}) differs by "
+                            f"{width_diff:+.2f} from album median ({med_width:.2f})."
+                        ),
+                    }
+                )
+
+        # 5. Mono compatibility & codec safety per track
+        if r["mono_sum_loss_db"] < -3.0:
+            flags.append("mono_compatibility_warning")
+            consistency_findings.append(
+                {
+                    "track_number": tnum,
+                    "title": title,
+                    "type": "mono_compatibility_warning",
+                    "severity": "moderate",
+                    "detail": f"Track {tnum:02d} ('{title}') mono sum loss is {r['mono_sum_loss_db']:+.2f} dB.",
+                }
+            )
+            suggested_actions.append(f"Track {tnum:02d} ('{title}'): enable `dynamic_stereo` or `imager` mono protection.")
+
+        if r["codec_status"] == "WARN":
+            flags.append("codec_peak_warning")
+            consistency_findings.append(
+                {
+                    "track_number": tnum,
+                    "title": title,
+                    "type": "codec_peak_warning",
+                    "severity": "moderate",
+                    "detail": f"Track {tnum:02d} ('{title}') reported AAC/MP3 post-codec peak overshoot.",
+                }
+            )
+
+        per_track_cohesion.append(
+            {
+                **r,
+                "tonal_delta_vs_album_8band_db": rel_8band,
+                "low_end_delta_vs_album_db": low_diff,
+                "tonal_tilt_delta_vs_album_db": tilt_diff,
+                "crest_delta_vs_album_db": crest_diff,
+                "lra_delta_vs_album_lu": lra_diff,
+                "transient_punch_delta_vs_album_db": punch_diff,
+                "stereo_width_delta_vs_album": width_diff,
+                "outlier_flags": flags,
+            }
+        )
+
+    conf = round(min(0.90, 0.45 + 0.08 * n_tracks), 2) if n_tracks >= 2 else 0.35
+    limitations = [
+        "Album cohesion analysis is diagnostic and advisory; tracks are never automatically forced to identical EQ, dynamics, or loudness.",
+        "Intentional per-track `loudness_offset_lu` values in `album.yaml` are honored as musical sequencing choices.",
+    ]
+    if n_tracks < 3:
+        limitations.append("Fewer than 3 tracks present; statistical median/MAD outlier confidence is limited.")
+
+    return {
+        "mode": "diagnostic_advisory",
+        "album_statistics": stats,
+        "intentional_offsets_lu": {
+            f"{tr.track_number:02d}_{tr.title}": tr.loudness_offset_lu for tr in tracks
+        },
+        "per_track_cohesion": per_track_cohesion,
+        "consistency_findings": consistency_findings,
+        "outlier_track_numbers": [r["track_number"] for r in per_track_cohesion if r["outlier_flags"]],
+        "suggested_corrective_actions": suggested_actions,
+        "confidence": conf,
+        "limitations": limitations,
+    }
+
+
 def run_batch_mastering(
     folder_or_manifest: str | Path,
     output_dir: str | Path | None = None,
@@ -175,7 +475,7 @@ def run_batch_mastering(
     export_dry_ab: bool = False,
     export_plots: bool = False,
 ) -> BatchAlbumResult:
-    """Master an album folder defined by album.yaml with loudness alignment, fades, metadata, and .cue."""
+    """Master an album folder defined by album.yaml with loudness alignment, fades, metadata, .cue, and cohesion QC."""
     manifest, base_dir = load_album_manifest(folder_or_manifest)
     out_dir = Path(output_dir) if output_dir else (base_dir / "mastered_album")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -227,11 +527,13 @@ def run_batch_mastering(
                 input_path=in_path,
                 output_path=out_path,
                 target_lufs=aligned_lufs,
+                loudness_offset_lu=entry.loudness_offset_lu,
                 qc=qc,
             )
         )
 
     cue_path = generate_cue_sheet(manifest, track_results, out_dir / f"{_safe_filename(manifest.title)}.cue")
+    cohesion = analyze_album_cohesion(manifest, track_results)
 
     summary_payload = {
         "schema_version": "album_qc.v1",
@@ -247,6 +549,7 @@ def run_batch_mastering(
                 "artist": tr.artist,
                 "isrc": tr.isrc,
                 "target_lufs": tr.target_lufs,
+                "loudness_offset_lu": tr.loudness_offset_lu,
                 "actual_lufs": tr.qc.actual_lufs,
                 "actual_true_peak_dbtp": tr.qc.actual_true_peak_dbtp,
                 "status": tr.qc.status,
@@ -254,6 +557,7 @@ def run_batch_mastering(
             }
             for tr in track_results
         ],
+        "cohesion": cohesion,
     }
     summary_path = out_dir / "album_qc_summary.json"
     summary_path.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
@@ -265,4 +569,5 @@ def run_batch_mastering(
         cue_path=cue_path,
         summary_path=summary_path,
         tracks=track_results,
+        cohesion=cohesion,
     )

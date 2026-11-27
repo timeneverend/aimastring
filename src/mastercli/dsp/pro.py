@@ -101,6 +101,13 @@ def limit(x, sr, p, *, gain_offset_db: float = 0.0, ceiling_override_dbtp: float
     p95_gr_actual = float(np.percentile(reduction, 95)) if len(reduction) else 0.0
     mean_gr_actual = float(np.mean(reduction)) if len(reduction) else 0.0
     active_ratio = float(np.mean(reduction > 0.1)) if len(reduction) else 0.0
+    # Compact 100 Hz max-pooled GR envelope for per-section QC attribution
+    blk = max(1, round(rate / 100.0))
+    n_blk = len(reduction) // blk
+    if n_blk >= 1:
+        gr_env_100hz = np.max(reduction[: n_blk * blk].reshape(n_blk, blk), axis=1)
+    else:
+        gr_env_100hz = np.array([max_gr_actual], dtype=np.float64)
     return y, {
         "max_gain_reduction_db": max_gr_actual,
         "p95_gain_reduction_db": p95_gr_actual,
@@ -112,6 +119,7 @@ def limit(x, sr, p, *, gain_offset_db: float = 0.0, ceiling_override_dbtp: float
         "gain_capped_by_max_gr": bool(gain_capped_by_max_gr),
         "effective_ceiling_dbtp": eff_ceiling_dbtp,
         "post_trim_db": post_trim_db,
+        "_gr_envelope_100hz": gr_env_100hz,
     }
 
 def clip(x,sr,p):
