@@ -1,0 +1,120 @@
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from mastercli.core.engine import default_session_output_path, run_mastering_chain
+from mastercli.guardrails.sanitizer import sanitize_recipe_text
+from mastercli.schemas.compat import dump_model
+from mastercli.metering.analyzer import analyze_audio, build_ai_prompt, build_qc_report
+from mastercli.plugins.verifier import inspect_vst3, smoke_test_vst3
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="mastercli", description="Offline AI-assisted song mastering CLI.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_an = sub.add_parser("analyze", help="Analyze an input WAV and generate analysis.v1 JSON.")
+    p_an.add_argument("input_wav")
+    p_an.add_argument("--target-lufs", type=float, default=-14.0)
+    p_an.add_argument("--ceiling-dbtp", type=float, default=-1.0)
+    p_an.add_argument("--genre", default="general")
+    p_an.add_argument("--ref", default="", help="Optional reference WAV for 8-band spectral delta.")
+    p_an.add_argument("--out", default="analysis.v1.json")
+    p_an.add_argument("--prompt-out", default="")
+
+    p_ms = sub.add_parser("master", help="Validate recipe.v1 JSON and render mastered WAV.")
+    p_ms.add_argument("input_wav")
+    p_ms.add_argument("--recipe", required=True)
+    p_ms.add_argument("--out", default="")
+    p_ms.add_argument("--strict", action="store_true")
+    p_ms.add_argument("--no-vst3", action="store_true")
+    p_ms.add_argument("--export-dry-ab", action="store_true", help="Also export a loudness-matched dry WAV.")
+    p_ms.add_argument("--plots", action="store_true", help="Export static dark-theme QC PNG charts into the output folder.")
+
+    p_vf = sub.add_parser("verify", help="Run post-master QC checks on a rendered WAV.")
+    p_vf.add_argument("master_wav")
+    p_vf.add_argument("--target-lufs", type=float, default=-14.0)
+    p_vf.add_argument("--ceiling-dbtp", type=float, default=-1.0)
+
+    p_in = sub.add_parser("inspect-vst3", help="Print parameter names and ranges for a VST3/AU plugin.")
+    p_in.add_argument("plugin_path")
+
+    p_tp = sub.add_parser("test-plugins", help="Smoke-test a VST3 plugin with a 1-second test tone.")
+    p_tp.add_argument("plugin_path")
+
+    p_bt = sub.add_parser("batch", help="Batch/album master a folder using album.yaml manifest.")
+    p_bt.add_argument("folder", help="Folder containing album.yaml (or direct path to album.yaml).")
+    p_bt.add_argument("--out", default="", help="Optional output folder (defaults to <folder>/mastered_album).")
+    p_bt.add_argument("--no-vst3", action="store_true")
+    p_bt.add_argument("--export-dry-ab", action="store_true")
+    p_bt.add_argument("--plots", action="store_true")
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "analyze":
+        report = analyze_audio(
+            args.input_wav,
+            target_lufs=args.target_lufs,
+            ceiling_dbtp=args.ceiling_dbtp,
+            genre=args.genre,
+            ref_path=args.ref or None,
+        )
+        Path(args.out).write_text(json.dumps(dump_model(report), indent=2), encoding="utf-8")
+        print(f"Saved analysis -> {args.out}")
+        if args.prompt_out:
+            Path(args.prompt_out).write_text(build_ai_prompt(report), encoding="utf-8")
+            print(f"Saved AI prompt -> {args.prompt_out}")
+        return 0
+
+    if args.cmd == "master":
+        raw = Path(args.recipe).read_text(encoding="utf-8")
+        res = sanitize_recipe_text(raw, strict=args.strict)
+        for w in res.warnings:
+            print(f"[WARN] {w}")
+        out_wav = Path(args.out) if args.out else default_session_output_path(args.input_wav)
+        qc = run_mastering_chain(
+            args.input_wav,
+            res.recipe,
+            out_wav,
+            prefer_vst3=not args.no_vst3,
+            export_dry_ab=args.export_dry_ab,
+            export_plots=args.plots,
+        )
+        print(json.dumps(dump_model(qc), indent=2))
+        return 0
+
+    if args.cmd == "verify":
+        qc = build_qc_report(args.master_wav, target_lufs=args.target_lufs, ceiling_dbtp=args.ceiling_dbtp)
+        print(json.dumps(dump_model(qc), indent=2))
+        return 0
+
+    if args.cmd == "inspect-vst3":
+        print(json.dumps(inspect_vst3(args.plugin_path), indent=2))
+        return 0
+
+    if args.cmd == "test-plugins":
+        ok = smoke_test_vst3(args.plugin_path)
+        print("PASS" if ok else "FAIL")
+        return 0 if ok else 1
+
+    if args.cmd == "batch":
+        from mastercli.workflow.batch import run_batch_mastering
+
+        res = run_batch_mastering(
+            args.folder,
+            output_dir=args.out or None,
+            prefer_vst3=not args.no_vst3,
+            export_dry_ab=args.export_dry_ab,
+            export_plots=args.plots,
+        )
+        print(res.summary_path.read_text(encoding="utf-8"))
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

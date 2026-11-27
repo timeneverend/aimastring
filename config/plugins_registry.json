@@ -1,0 +1,104 @@
+{
+  "schema_version": "registry.v1",
+  "modules": {
+    "pre_stage": {
+      "engine": "builtin",
+      "preferred_vst3": null,
+      "fallback": "builtin_pre_stage",
+      "param_map": {}
+    },
+    "eq": {
+      "engine": "vst3_or_fallback",
+      "preferred_vst3": "FreeEQ8.vst3",
+      "license": "GPL-3.0",
+      "fallback": "builtin_eq",
+      "param_map": {
+        "adapter_mode": "freeeq8_bands",
+        "max_bands": 8,
+        "linear_phase_key": "linear_phase",
+        "processing_mode_key": "processing_mode",
+        "band_type_map": {
+          "bell": "Bell",
+          "low_shelf": "LowShelf",
+          "high_shelf": "HighShelf",
+          "low_cut": "HighPass",
+          "high_cut": "LowPass"
+        },
+        "channel_map": {
+          "stereo": "Both",
+          "mid": "L / Mid",
+          "side": "R / Side"
+        }
+      }
+    },
+    "bus_comp": {
+      "engine": "vst3_or_fallback",
+      "preferred_vst3": "Versatile Compressor.vst3",
+      "license": "Open-Source JUCE",
+      "fallback": "builtin_bus_comp",
+      "param_map": {
+        "threshold_db": {
+          "vst_key": "threshold",
+          "min": -36.0,
+          "max": 0.0
+        },
+        "ratio": {
+          "vst_key": "ratio",
+          "min": 1.0,
+          "max": 8.0
+        },
+        "attack_ms": {
+          "vst_key": "attack",
+          "min": 1.0,
+          "max": 150.0
+        },
+        "release_ms": {
+          "vst_key": "release",
+          "min": 10.0,
+          "max": 1000.0
+        },
+        "makeup_db": {
+          "vst_key": "output_gain",
+          "min": -6.0,
+          "max": 12.0
+        }
+      }
+    },
+    "saturation": {
+      "engine": "vst3_or_fallback",
+      "preferred_vst3": "Airwindows Consolidated.vst3",
+      "license": "MIT",
+      "fallback": "builtin_saturation",
+      "param_map": {}
+    },
+    "imager": {
+      "engine": "builtin",
+      "preferred_vst3": null,
+      "fallback": "builtin_imager",
+      "param_map": {}
+    },
+    "limiter": {
+      "engine": "vst3_or_fallback",
+      "preferred_vst3": "LSP Limiter Stereo.vst3",
+      "license": "LGPL",
+      "fallback": "builtin_limiter",
+      "param_map": {
+        "ceiling_dbtp": {
+          "vst_key": "th",
+          "min": -3.0,
+          "max": -0.1
+        },
+        "lookahead_ms": {
+          "vst_key": "lk",
+          "min": 0.5,
+          "max": 10.0
+        },
+        "release_ms": {
+          "vst_key": "rt",
+          "min": 10.0,
+          "max": 500.0
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-master-studio"
+version = "0.1.0"
+description = "Offline Python/PySide6 song mastering tool driven by manual AI chat JSON recipes."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "GPL-3.0-or-later" }
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "pydantic>=2.6",
+    "soundfile>=0.12",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+ui = [
+    "PySide6>=6.7",
+]
+vst3 = [
+    "pedalboard>=0.9",
+]
+audio-extra = [
+    "soxr>=0.3",
+    "pyloudnorm>=0.1.1",
+    "mutagen>=1.47",
+]
+plots = [
+    "matplotlib>=3.8",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+mastercli = "mastercli.cli:main"
+mastercli-ui = "mastercli.ui.main_window:launch"
+
+[tool.setuptools.packages.find]
+where = ["src"]

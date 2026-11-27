@@ -1,0 +1,90 @@
+{
+  "schema_version": "recipe.v1",
+  "rationale": "Trim subsonic rumble, gentle 240 Hz cleanup, light glue, target -14 LUFS / -1.0 dBTP.",
+  "chain": [
+    {
+      "module": "pre_stage",
+      "bypass": false,
+      "params": {
+        "gain_db": 0.0,
+        "remove_dc": true,
+        "hpf_hz": 25.0,
+        "hpf_slope_db": 18
+      }
+    },
+    {
+      "module": "eq",
+      "bypass": false,
+      "params": {
+        "phase_mode": "minimum",
+        "bands": [
+          {
+            "channel": "mid",
+            "type": "bell",
+            "freq_hz": 240.0,
+            "gain_db": -1.5,
+            "q": 1.4
+          },
+          {
+            "channel": "side",
+            "type": "high_shelf",
+            "freq_hz": 8500.0,
+            "gain_db": 1.0,
+            "q": 0.7
+          }
+        ]
+      }
+    },
+    {
+      "module": "bus_comp",
+      "bypass": false,
+      "params": {
+        "threshold_db": -18.0,
+        "ratio": 1.5,
+        "attack_ms": 40.0,
+        "release_ms": 160.0,
+        "makeup_db": 0.5,
+        "mix": 1.0
+      }
+    },
+    {
+      "module": "saturation",
+      "bypass": false,
+      "params": {
+        "mode": "tape",
+        "drive_db": 1.2,
+        "mix": 0.2,
+        "oversample": 4
+      }
+    },
+    {
+      "module": "imager",
+      "bypass": false,
+      "params": {
+        "mono_below_hz": 160.0,
+        "mid_width": 1.0,
+        "high_width": 1.08,
+        "high_crossover_hz": 2000.0
+      }
+    },
+    {
+      "module": "limiter",
+      "bypass": false,
+      "params": {
+        "target_lufs": -14.0,
+        "ceiling_dbtp": -1.0,
+        "lookahead_ms": 2.0,
+        "release_ms": 80.0,
+        "oversample": 4
+      }
+    }
+  ],
+  "export": {
+    "format": "wav",
+    "sample_rate_hz": 48000,
+    "bit_depth": 24,
+    "dither": "none",
+    "fade_in_ms": 10.0,
+    "fade_out_ms": 100.0
+  }
+}

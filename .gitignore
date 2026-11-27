@@ -1,0 +1,25 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Audio outputs & local tests
+outputs/
+*.wav
+*.flac
+*.aiff
+*.mp3
+*.aac
+*.analysis.v1.json
+*.prompt.txt
+*.vst3/
+
+# Local machine settings (contains personal ffmpeg path)
+config/settings.local.json
+.vscode/
+.DS_Store
+Thumbs.db
