@@ -1,0 +1,33 @@
+{
+  "modified": [
+    "src/mastercli/schemas/recipe.py",
+    "src/mastercli/schemas/compat.py",
+    "src/mastercli/guardrails/sanitizer.py",
+    "src/mastercli/dsp/processors.py",
+    "src/mastercli/metering/analyzer.py",
+    "src/mastercli/plugins/registry.py",
+    "src/mastercli/plugins/vst3_adapter.py",
+    "src/mastercli/io/loader.py",
+    "src/mastercli/io/exporter.py",
+    "src/mastercli/core/engine.py",
+    "src/mastercli/workflow/ab_match.py",
+    "tests/test_ab_match.py",
+    "src/mastercli/schemas/qc.py",
+    "src/mastercli/ui/main_window.py",
+    "config/settings.json",
+    "docs/PROGRESS.md",
+    "docs/ARCHITECTURE.md",
+    "docs/SCHEMAS.md",
+    "docs/AI_PROMPT_TEMPLATE.md",
+    "docs/PLUGIN_MAPPING.md",
+    "CHANGELOG.md"
+  ],
+  "created": [
+    "tests/test_pro_dsp_upgrade.py",
+    "src/mastercli/dsp/core_upgrade.py",
+    "src/mastercli/dsp/effects.py",
+    "src/mastercli/dsp/pro.py",
+    "src/mastercli/metering/precision.py",
+    "src/mastercli/schemas/effects.py"
+  ]
+}
