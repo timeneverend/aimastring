@@ -33,6 +33,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ms.add_argument("--no-vst3", action="store_true")
     p_ms.add_argument("--export-dry-ab", action="store_true", help="Also export a loudness-matched dry WAV.")
     p_ms.add_argument("--plots", action="store_true", help="Export static dark-theme QC PNG charts into the output folder.")
+    p_ms.add_argument("--no-optimize", action="store_true", help="Disable closed-loop loudness/peak/codec optimization.")
+    p_ms.add_argument("--max-iterations", type=int, default=5, help="Maximum closed-loop optimization passes (1-8).")
 
     p_vf = sub.add_parser("verify", help="Run post-master QC checks on a rendered WAV.")
     p_vf.add_argument("master_wav")
@@ -82,6 +84,8 @@ def main(argv: list[str] | None = None) -> int:
             prefer_vst3=not args.no_vst3,
             export_dry_ab=args.export_dry_ab,
             export_plots=args.plots,
+            optimize=not args.no_optimize,
+            max_opt_iterations=args.max_iterations,
         )
         print(json.dumps(dump_model(qc), indent=2))
         return 0

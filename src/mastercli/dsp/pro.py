@@ -59,30 +59,60 @@ def compress(x,sr,p):
     if getattr(p,'auto_gain',False): result=compensation(x,result,sr)
     return result,float(np.max(gr))
 
-def limit(x,sr,p):
+def limit(x, sr, p, *, gain_offset_db: float = 0.0, ceiling_override_dbtp: float | None = None):
     """Lookahead peak envelope, bounded loudness gain and final oversampled safety trim."""
-    factor=p.oversample; rate=sr*factor; ceiling=float(amp(p.ceiling_dbtp))
-    target=integrated_loudness(x,sr)
-    gain_db=0 if target<-100 else float(np.clip(p.target_lufs-target,-30,24))
-    max_gr=getattr(p,'max_gr_db',6.)
-    raw_tp=true_peak_linear(x)
+    factor = p.oversample
+    rate = sr * factor
+    eff_ceiling_dbtp = float(p.ceiling_dbtp if ceiling_override_dbtp is None else ceiling_override_dbtp)
+    ceiling = float(amp(eff_ceiling_dbtp))
+    target = integrated_loudness(x, sr)
+    base_gain_db = 0.0 if target < -70.0 else float(np.clip(p.target_lufs - target, -30.0, 24.0))
+    requested_gain_db = 0.0 if target < -70.0 else float(np.clip(base_gain_db + float(gain_offset_db), -30.0, 24.0))
+    max_gr = float(getattr(p, "max_gr_db", 6.0))
+    raw_tp = true_peak_linear(x, max(4, factor))
+    gain_db = requested_gain_db
+    gain_capped_by_max_gr = False
     # Prefer quieter output to demanding more peak reduction than budgeted.
-    if raw_tp>0: gain_db=min(gain_db,p.ceiling_dbtp+max_gr-float(db(raw_tp)))
-    up=resample_poly(x*amp(gain_db),factor,1,axis=0)
-    req=np.maximum(0,db(np.max(np.abs(up),axis=1)/ceiling))
-    look=max(1,round(rate*p.lookahead_ms/1000))
+    if raw_tp > 0.0:
+        max_allowed_gain = eff_ceiling_dbtp + max_gr - float(db(raw_tp))
+        if gain_db > max_allowed_gain + 1e-9:
+            gain_db = max_allowed_gain
+            gain_capped_by_max_gr = True
+    up = resample_poly(x * amp(gain_db), factor, 1, axis=0)
+    req = np.maximum(0.0, db(np.max(np.abs(up), axis=1) / ceiling))
+    look = max(1, round(rate * p.lookahead_ms / 1000.0))
     # A future max followed by a trailing mean yields a lookahead attack ramp.
-    fwd=maximum_filter1d(req,size=look+1,origin=-( (look+1)//2 ),mode='constant',cval=0)
-    extended=np.pad(fwd,(look,0),mode='edge')
-    csum=np.r_[0.,np.cumsum(extended)]
-    attack=(csum[look+1:]-csum[:-(look+1)])/(look+1)
-    needed=np.maximum(req,attack)
-    idx=np.arange(len(needed),dtype=float); slope=12/max(1,rate*p.release_ms/1000)
-    reduction=np.maximum(needed,np.maximum.accumulate(needed+slope*idx)-slope*idx)
-    y=resample_poly(up*amp(-reduction)[:,None],1,factor,axis=0)[:len(x)]
-    tp=true_peak_linear(y)
-    if tp>ceiling: y*=ceiling*.999/tp
-    return y,{'max_gain_reduction_db':float(reduction.max()),'input_gain_db':gain_db}
+    fwd = maximum_filter1d(req, size=look + 1, origin=-((look + 1) // 2), mode="constant", cval=0.0)
+    extended = np.pad(fwd, (look, 0), mode="edge")
+    csum = np.r_[0.0, np.cumsum(extended)]
+    attack = (csum[look + 1 :] - csum[: -(look + 1)]) / (look + 1)
+    needed = np.maximum(req, attack)
+    idx = np.arange(len(needed), dtype=float)
+    slope = 12.0 / max(1, rate * p.release_ms / 1000.0)
+    reduction = np.maximum(needed, np.maximum.accumulate(needed + slope * idx) - slope * idx)
+    y = resample_poly(up * amp(-reduction)[:, None], 1, factor, axis=0)[: len(x)]
+    tp = max(true_peak_linear(y, 4), true_peak_linear(y, factor) if factor != 4 else 0.0)
+    post_trim_db = 0.0
+    if tp > ceiling * 0.9985:
+        scale = (ceiling * 0.9985) / tp
+        y *= scale
+        post_trim_db = float(db(scale))
+    max_gr_actual = float(reduction.max()) if len(reduction) else 0.0
+    p95_gr_actual = float(np.percentile(reduction, 95)) if len(reduction) else 0.0
+    mean_gr_actual = float(np.mean(reduction)) if len(reduction) else 0.0
+    active_ratio = float(np.mean(reduction > 0.1)) if len(reduction) else 0.0
+    return y, {
+        "max_gain_reduction_db": max_gr_actual,
+        "p95_gain_reduction_db": p95_gr_actual,
+        "mean_gain_reduction_db": mean_gr_actual,
+        "active_limiting_ratio": active_ratio,
+        "input_gain_db": float(gain_db),
+        "requested_gain_db": float(requested_gain_db),
+        "applied_gain_offset_db": float(gain_offset_db),
+        "gain_capped_by_max_gr": bool(gain_capped_by_max_gr),
+        "effective_ceiling_dbtp": eff_ceiling_dbtp,
+        "post_trim_db": post_trim_db,
+    }
 
 def clip(x,sr,p):
     if p.drive_db==0 and true_peak_linear(x,p.oversample)<=amp(p.ceiling_db)*(1 if p.mode=='hard' else .8): return x.copy(),0.

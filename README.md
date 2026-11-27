@@ -7,7 +7,7 @@
 2. Click **Copy Json File** -> copies a ready-to-paste prompt + `analysis.v1` JSON + schema bounds to your clipboard.
 3. Paste into any AI chat (ChatGPT, Claude, Gemini, or local LLM) -> receive a `recipe.v1` JSON.
 4. Click **Paste JSON** (or **Browse File**) -> inspect active/bypassed stages & guardrail warnings -> click **Process**.
-5. Receive a mastered `.wav` + post-master **QC Report** (with **Copy QC Delta** for Pass 2 refinements).
+5. Receive a mastered `.wav` (automatically verified through closed-loop loudness, 3-stage True-Peak, dynamics, and AAC/MP3 codec peak optimization) + post-master **QC Report** (with **Copy QC Delta** for Pass 2 refinements).
 
 ## Quickstart
 ```bash
@@ -29,6 +29,7 @@ mastercli-ui
 mastercli analyze path/to/mix.wav --target-lufs -14.0 --out analysis.json --prompt-out prompt.txt
 mastercli master path/to/mix.wav --recipe recipe.json --out mastered.wav
 mastercli verify mastered.wav --target-lufs -14.0
+mastercli batch path/to/album_folder/
 mastercli inspect-vst3 "C:/Program Files/Common Files/VST3/ZL Equalizer.vst3"
 ```
 

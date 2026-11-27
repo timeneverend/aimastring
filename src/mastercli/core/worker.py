@@ -34,6 +34,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ms.add_argument("--no-vst3", action="store_true")
     p_ms.add_argument("--export-dry-ab", action="store_true")
     p_ms.add_argument("--plots", action="store_true")
+    p_ms.add_argument("--no-optimize", action="store_true")
+    p_ms.add_argument("--max-iterations", type=int, default=5)
 
     args = parser.parse_args(argv)
 
@@ -76,6 +78,8 @@ def main(argv: list[str] | None = None) -> int:
                 progress_cb=on_prog,
                 export_dry_ab=args.export_dry_ab,
                 export_plots=args.plots,
+                optimize=not args.no_optimize,
+                max_opt_iterations=args.max_iterations,
             )
             result_payload = {
                 "event": "result",

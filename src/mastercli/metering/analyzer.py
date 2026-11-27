@@ -359,3 +359,83 @@ def build_qc_report(
         warnings=warnings,
         output_file=str(Path(out_path).resolve()),
     )
+
+
+def build_pass2_qc_prompt(
+    qc: QcReport | dict | str,
+    previous_recipe: dict | None = None,
+) -> str:
+    """Build an enriched Pass 2 AI refinement prompt from a `qc_delta.v1` report."""
+    if isinstance(qc, QcReport):
+        qc_dict = dump_model(qc)
+    elif isinstance(qc, str):
+        try:
+            qc_dict = json.loads(qc)
+        except Exception:
+            return (
+                "Here is the Pass 1 post-master QC report. Please adjust the previous recipe.v1 JSON "
+                "to hit the target LUFS and ceiling cleanly, returning ONLY valid recipe.v1 JSON:\n\n"
+                f"```json\n{qc}\n```"
+            )
+    else:
+        qc_dict = dict(qc)
+
+    summary_lines: list[str] = [
+        f"- Overall QC Status: {qc_dict.get('status', 'UNKNOWN')}",
+        f"- Loudness: target {qc_dict.get('target_lufs')} LUFS | actual {qc_dict.get('actual_lufs')} LUFS "
+        f"(delta {qc_dict.get('lufs_delta_lu', 0.0):+.2f} LU)",
+        f"- True Peak: requested ceiling {qc_dict.get('ceiling_dbtp')} dBTP | "
+        f"actual exported {qc_dict.get('actual_true_peak_dbtp')} dBTP",
+    ]
+
+    opt = qc_dict.get("optimization") or {}
+    if opt:
+        summary_lines.append(
+            f"- Closed-Loop Optimizer: {opt.get('iterations_run', 1)} iteration(s), "
+            f"converged={opt.get('converged')}, effective ceiling={opt.get('effective_ceiling_dbtp')} dBTP, "
+            f"gain trim={opt.get('applied_gain_offset_db', 0.0):+.2f} dB ({opt.get('stop_reason', '')})"
+        )
+        if opt.get("transparent_limit_reached") and not opt.get("loudness_target_reached"):
+            summary_lines.append(
+                "- Transparency Constraint Hit: Limiter alone could not push louder without exceeding dynamic/GR "
+                "guardrails. If closer target loudness is needed, shape crest factor or excess sub-bass upstream "
+                "(e.g., gentle pre_stage HPF, subtle bus_comp/multiband/clipper, or taming resonant peaks) rather "
+                "than forcing excessive final limiting."
+            )
+        if (opt.get("effective_ceiling_dbtp") or -1.0) < (opt.get("requested_ceiling_dbtp") or -1.0) - 0.01:
+            summary_lines.append(
+                f"- Codec Headroom Note: Optimizer lowered ceiling to {opt.get('effective_ceiling_dbtp')} dBTP "
+                "to prevent AAC/MP3 peak overshoot; keep `ceiling_dbtp` at or below this value."
+            )
+
+    dyn = qc_dict.get("dynamics_and_artifacts") or {}
+    indicators = dyn.get("indicators") or []
+    if indicators:
+        summary_lines.append("- Technical Indicators (objective measurements, weigh alongside musical intent):")
+        for ind in indicators:
+            summary_lines.append(f"  * [{ind.get('severity', 'info').upper()}] {ind.get('note', '')}")
+
+    unresolved = qc_dict.get("unresolved_issues") or []
+    if unresolved:
+        summary_lines.append("- Unresolved Technical Issues:")
+        for item in unresolved:
+            summary_lines.append(f"  * {item}")
+
+    recipe_ref = previous_recipe or qc_dict.get("requested_recipe") or qc_dict.get("effective_recipe")
+    recipe_section = (
+        f"\nPREVIOUS RECIPE.V1:\n```json\n{json.dumps(recipe_ref, indent=2)}\n```\n"
+        if recipe_ref is not None
+        else ""
+    )
+
+    qc_json_str = json.dumps(qc_dict, indent=2)
+    digest = "\n".join(summary_lines)
+    return (
+        "You are a senior mastering engineer performing Pass 2 refinement. Review the Pass 1 post-master "
+        "`qc_delta.v1` report and closed-loop optimization summary below, refine the `recipe.v1` upstream "
+        "processing to resolve any remaining tonal, dynamic, stereo, or headroom issues, and return ONLY a "
+        "valid `recipe.v1` JSON object (strict `extra=\"forbid\"`, `limiter` last with `bypass: false`).\n\n"
+        f"PASS 1 ENGINEERING SUMMARY:\n{digest}\n"
+        f"{recipe_section}\n"
+        f"PASS 1 QC REPORT (`qc_delta.v1`):\n```json\n{qc_json_str}\n```"
+    )

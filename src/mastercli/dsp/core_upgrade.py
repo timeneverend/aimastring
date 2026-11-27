@@ -72,5 +72,16 @@ class ImagerProcessor(Effect):
         return np.column_stack((mid+s,mid-s))
 class LimiterProcessor(Effect):
     name='limiter'
+    def __init__(self, params, *, gain_offset_db: float = 0.0, ceiling_override_dbtp: float | None = None):
+        super().__init__(params)
+        self.gain_offset_db = float(gain_offset_db)
+        self.ceiling_override_dbtp = ceiling_override_dbtp
     def process(self,x,sr):
-        y,self.stats=limit(x,sr,self.params); return y
+        y,self.stats=limit(
+            x,
+            sr,
+            self.params,
+            gain_offset_db=self.gain_offset_db,
+            ceiling_override_dbtp=self.ceiling_override_dbtp,
+        )
+        return y

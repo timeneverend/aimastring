@@ -7,7 +7,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, Qt
+from PySide6.QtCore import QProcess, QProcessEnvironment, Qt
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from mastercli.guardrails.sanitizer import SanitizeResult, sanitize_recipe_text
+from mastercli.metering.analyzer import build_pass2_qc_prompt
 from mastercli.schemas.compat import dump_model
 from mastercli.workflow.codec_sim import format_codec_check_banner
 
@@ -349,6 +350,11 @@ class MainWindow(QMainWindow):
         self.btn_process.setEnabled(False)
 
         self.process = QProcess(self)
+        env = QProcessEnvironment.systemEnvironment()
+        src_root = str(Path(__file__).resolve().parents[2])
+        existing_py = env.value("PYTHONPATH", "")
+        env.insert("PYTHONPATH", f"{src_root}{os.pathsep}{existing_py}" if existing_py else src_root)
+        self.process.setProcessEnvironment(env)
         pending = bytearray()
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
 
@@ -456,11 +462,8 @@ class MainWindow(QMainWindow):
         QApplication.clipboard().setText(msg)
 
     def _copy_qc_delta(self) -> None:
-        msg = (
-            "Here is the Pass 1 post-master QC report. Please adjust the previous recipe.v1 JSON "
-            "to hit the target LUFS and ceiling cleanly, returning ONLY valid recipe.v1 JSON:\n\n"
-            f"```json\n{self.last_qc_json}\n```"
-        )
+        prev = dump_model(self.current_recipe.recipe) if self.current_recipe else None
+        msg = build_pass2_qc_prompt(self.last_qc_json, previous_recipe=prev)
         QApplication.clipboard().setText(msg)
 
     def _open_output_folder(self) -> None:

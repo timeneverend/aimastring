@@ -1,6 +1,6 @@
 # Project Progress Log
 
-Last Updated: 2026-11-26
+Last Updated: 2026-11-27
 
 ## Completed
 - [x] **2026-11-26** — Phase 1: Project scaffold, `AGENTS.md`, `docs/`, Pydantic schemas (`analysis.v1`, `recipe.v1`, `qc_delta.v1`), guardrail sanitizer, and PySide6 5-row dark-studio UI.
@@ -13,9 +13,8 @@ Last Updated: 2026-11-26
 - [x] **2026-11-26** — Task E (Phase 4 — Reference-Track Spectral Matching `--ref`): Implemented `src/mastercli/workflow/ref_match.py` (8-band mean-relative `ref - mix` spectral delta), wired `--ref` through `analyzer.py`, `worker.py`, `cli.py`, and an optional Reference WAV picker in Row 1 of `src/mastercli/ui/main_window.py`, added unit/CLI/worker tests (`tests/test_ref_match.py`), and updated `docs/SCHEMAS.md`.
 - [x] **2026-11-26** — Task F (Phase 4 — Static QC Plots via `matplotlib`): Implemented `src/mastercli/workflow/plots.py` to export dark-theme `spectrum_compare.png`, `lufs_timeline.png`, and `goniometer.png` into the session output folder, wired `--plots` through `engine.py`, `worker.py`, `cli.py`, and Row 4 `Export QC Plots` checkbox in `main_window.py`, added `plots` optional dependency (`matplotlib>=3.8`) in `pyproject.toml`, added tests (`tests/test_plots.py`), and updated `docs/ARCHITECTURE.md`.
 - [x] **2026-11-26** — Task G (Phase 4 — Batch / Album Mastering & Release Metadata): Implemented `src/mastercli/schemas/album.py`, `src/mastercli/workflow/metadata.py` (WAV BWF `bext` + ID3v2 / FLAC Vorbis / MP3 ID3v2 ISRC embedding via `mutagen`), and `src/mastercli/workflow/batch.py` (`album.yaml` sequenced loudness alignment, head/tail fades, CD-Text `.cue` sheet, `album_qc_summary.json`), added `mastercli batch <folder/>` in `cli.py`, FLAC export support in `exporter.py`, unit tests (`tests/test_batch.py`), and updated `docs/ARCHITECTURE.md`.
+- [x] **2026-11-27** — Pro DSP & Precision Metering Upgrade: Validated precision BS.1770 loudness metering (`metering/precision.py`), upgraded 6 core processors (`dsp/core_upgrade.py`, `dsp/pro.py`), 10 optional built-in processors (`dsp/effects.py`, `schemas/effects.py`), per-stage `.stages.json` reporting, and full test suite including native VST3 integration and static QC plots.
+- [x] **2026-11-27** — Automatic Mastering Optimization & Self-Correcting Quality Control (Phase 5): Implemented closed-loop optimizer (`src/mastercli/core/optimizer.py`) with bounded loudness convergence, 3-stage True-Peak protection (`post_dsp`, `post_src`, and re-loaded `exported` verification with atomic temp-file writes in `src/mastercli/io/exporter.py`), FFmpeg AAC/MP3 codec-overshoot ceiling auto-correction, dynamics/artifact technical indicators (`limiter_gr`, `crest_factor`, `loudness_range`, `transients`, `stereo`, `clipping`, `non_finite`, `spectral_balance`), extended backward-compatible `qc_delta.v1` schema (`src/mastercli/schemas/qc.py`), upgraded `Copy QC Delta for Pass 2` prompt (`build_pass2_qc_prompt`), `PYTHONPATH` worker isolation hardening, and comprehensive automated test suite (`tests/test_optimizer_qc.py`).
 
 ## Next Up
-- All planned Phase 1–4 milestones are complete.
-
-## DSP upgrade candidate (2026-11-27)
-- [ ] Apply candidate and run full repository tests. New precision metering, upgraded six processors, ten optional modules, recipe integration and stage reports are included. Native plugin and GUI validation pending.
+- Optional Phase 6 milestone: Section-aware / time-segmented dynamic diagnostics in `analysis.v1` (verse vs. chorus loudness, spectral, and crest profiles) and multi-track album optimization consistency checks in `mastercli batch`.

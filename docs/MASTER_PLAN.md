@@ -23,3 +23,10 @@
 - [x] Optional reference-track FFT delta in `analyze --ref <ref.wav>`.
 - [x] Optional static QC plots (`spectrum_compare.png`, `lufs_timeline.png`, `goniometer.png`) via `matplotlib`.
 - [x] Batch/album mastering (`mastercli batch`) with head/tail fades and ISRC / ID3 / CD-Text `.cue` embedding.
+
+## Phase 5 — Pro DSP & Self-Correcting Closed-Loop Mastering (v1.1+)
+- [x] Precision BS.1770 loudness metering (`metering/precision.py`), upgraded 6-stage core processors (`dsp/core_upgrade.py`, `dsp/pro.py`), and 10 optional built-in mastering processors (`dsp/effects.py`, `schemas/effects.py`).
+- [x] Closed-loop mastering optimizer (`core/optimizer.py`): bounded `Analyze -> Render -> Measure -> Evaluate -> Correct -> Verify` loop originating every candidate from the original mix while preserving AI artistic stages and user bypasses.
+- [x] Automatic loudness convergence with dynamics, crest-factor, loudness-range, and transient preservation constraints, plus honest reporting when target LUFS cannot be reached transparently.
+- [x] 3-stage True-Peak protection (`post_dsp`, `post_src`, and re-loaded `exported` file verification) with atomic temporary-file writes (`io/exporter.py`) and automatic FFmpeg AAC/MP3 codec-overshoot ceiling correction.
+- [x] Extended `qc_delta.v1` diagnostics (`before_after`, `optimization`, `dynamics_and_artifacts` technical indicators, `final_verification`, `processing_engines`, `unresolved_issues`) and upgraded `Copy QC Delta for Pass 2` prompt (`build_pass2_qc_prompt`).

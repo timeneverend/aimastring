@@ -42,3 +42,7 @@ mastercli-ui = "mastercli.ui.main_window:launch"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from mastercli.dsp.effects import EFFECTS
 from mastercli.dsp.processors import (
     BusCompProcessor,
     EqProcessor,
@@ -13,10 +14,9 @@ from mastercli.dsp.processors import (
     SaturationProcessor,
 )
 from mastercli.plugins.base import BaseProcessor
-from mastercli.dsp.effects import EFFECTS
 from mastercli.plugins.vst3_adapter import VST3Adapter
-from mastercli.schemas.recipe import ChainModule
 from mastercli.schemas.compat import dump_model
+from mastercli.schemas.recipe import ChainModule
 
 DEFAULT_REGISTRY_PATH = Path(__file__).resolve().parents[3] / "config" / "plugins_registry.json"
 DEFAULT_SETTINGS_PATH = Path(__file__).resolve().parents[3] / "config" / "settings.json"
@@ -33,21 +33,39 @@ def _find_vst3(filename: str | None, search_paths: list[str]) -> Path | None:
     return None
 
 
+def _tag_processor(
+    proc: BaseProcessor,
+    *,
+    requested_engine: str = "Built-in",
+    plugin_name: str | None = None,
+    plugin_path: Path | str | None = None,
+    fallback_used: bool = False,
+    fallback_reason: str | None = None,
+) -> BaseProcessor:
+    setattr(proc, "requested_engine", requested_engine)
+    setattr(proc, "plugin_name", plugin_name)
+    if not isinstance(getattr(proc, "plugin_path", None), Path):
+        setattr(proc, "plugin_path", Path(plugin_path) if plugin_path else None)
+    setattr(proc, "fallback_used", fallback_used)
+    setattr(proc, "fallback_reason", fallback_reason)
+    return proc
+
+
 def _build_builtin(mod: ChainModule) -> BaseProcessor:
     if mod.module == "pre_stage":
-        return PreStageProcessor(mod.params)
+        return _tag_processor(PreStageProcessor(mod.params))
     if mod.module == "eq":
-        return EqProcessor(mod.params)
+        return _tag_processor(EqProcessor(mod.params))
     if mod.module == "bus_comp":
-        return BusCompProcessor(mod.params)
+        return _tag_processor(BusCompProcessor(mod.params))
     if mod.module == "saturation":
-        return SaturationProcessor(mod.params)
+        return _tag_processor(SaturationProcessor(mod.params))
     if mod.module == "imager":
-        return ImagerProcessor(mod.params)
+        return _tag_processor(ImagerProcessor(mod.params))
     if mod.module == "limiter":
-        return LimiterProcessor(mod.params)
+        return _tag_processor(LimiterProcessor(mod.params))
     if mod.module in EFFECTS:
-        return EFFECTS[mod.module](mod.params)
+        return _tag_processor(EFFECTS[mod.module](mod.params))
     raise ValueError(f"Unsupported module: {mod.module}")
 
 
@@ -85,7 +103,20 @@ def build_processor_for_module(
 ) -> BaseProcessor:
     """Resolve a recipe module to an installed open-source VST3 or built-in Python fallback."""
     # Use built-in for capabilities not represented in verified legacy mappings.
-    if mod.module == "limiter" or (mod.module == "eq" and (mod.params.auto_gain or any(b.dynamic_db for b in mod.params.bands))) or (mod.module == "bus_comp" and (mod.params.detector != "peak" or mod.params.auto_gain or mod.params.max_gr_db != 6 or mod.params.knee_db != 4 or mod.params.sc_hpf_hz != 100)):
+    if (
+        mod.module == "limiter"
+        or (mod.module == "eq" and (mod.params.auto_gain or any(b.dynamic_db for b in mod.params.bands)))
+        or (
+            mod.module == "bus_comp"
+            and (
+                mod.params.detector != "peak"
+                or mod.params.auto_gain
+                or mod.params.max_gr_db != 6
+                or mod.params.knee_db != 4
+                or mod.params.sc_hpf_hz != 100
+            )
+        )
+    ):
         return _build_builtin(mod)
     if not prefer_vst3 or not registry_path.exists():
         return _build_builtin(mod)
@@ -95,21 +126,34 @@ def build_processor_for_module(
     if entry.get("engine") != "vst3_or_fallback":
         return _build_builtin(mod)
 
+    preferred_name = entry.get("preferred_vst3")
     search_paths: list[str] = []
     if settings_path.exists():
         search_paths = json.loads(settings_path.read_text(encoding="utf-8")).get("vst3_search_paths", [])
 
-    vst_path = _find_vst3(entry.get("preferred_vst3"), search_paths)
+    vst_path = _find_vst3(preferred_name, search_paths)
     param_map: dict[str, Any] = entry.get("param_map", {})
     if vst_path is None or not param_map:
-        return _build_builtin(mod)
+        return _tag_processor(
+            _build_builtin(mod),
+            requested_engine="VST3 (optional)",
+            plugin_name=preferred_name,
+            fallback_used=False,
+            fallback_reason="Preferred VST3 not installed or unmapped; using built-in DSP",
+        )
 
     try:
         if param_map.get("adapter_mode") == "freeeq8_bands":
             if not getattr(mod.params, "bands", []):
                 return _build_builtin(mod)
             mapped = _map_freeeq8_params(mod, param_map)
-            return VST3Adapter(mod.module, vst_path, mapped)
+            adapter = VST3Adapter(mod.module, vst_path, mapped)
+            return _tag_processor(
+                adapter,
+                requested_engine="VST3",
+                plugin_name=vst_path.name,
+                plugin_path=str(vst_path),
+            )
 
         params_dict = dump_model(mod.params)
         mapped = {
@@ -118,6 +162,19 @@ def build_processor_for_module(
             if isinstance(spec, dict) and k in params_dict and "vst_key" in spec
         }
         mix = float(params_dict["mix"]) if ("mix" in params_dict and "mix" not in param_map) else 1.0
-        return VST3Adapter(mod.module, vst_path, mapped, mix=mix)
-    except Exception:
-        return _build_builtin(mod)
+        adapter = VST3Adapter(mod.module, vst_path, mapped, mix=mix)
+        return _tag_processor(
+            adapter,
+            requested_engine="VST3",
+            plugin_name=vst_path.name,
+            plugin_path=str(vst_path),
+        )
+    except Exception as exc:
+        return _tag_processor(
+            _build_builtin(mod),
+            requested_engine="VST3",
+            plugin_name=vst_path.name,
+            plugin_path=str(vst_path),
+            fallback_used=True,
+            fallback_reason=f"VST3 initialization failed ({exc}); used built-in DSP",
+        )
