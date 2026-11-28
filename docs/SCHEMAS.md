@@ -35,3 +35,7 @@ All Pydantic contracts inherit `StrictModel` (`extra="forbid"`, `allow_inf_nan=F
 - `ab_comparison.v1` (`workflow/ab_match.py`): Sample-aligned, peak-safe common-loudness candidate comparison sidecar (`_ab_comparison.json`).
 - `listening_worksheet.v1` & `listening_key.v1` (`workflow/listening_test.py`): Blind listener rating/ABX templates and sealed randomization key.
 - `album_qc.v1` (`workflow/batch.py`): Cross-track album mastering summary and diagnostic cohesion report.
+
+## 5. `vocal_recipe.v1`, `vocal_analysis.v1` & `vocal_production_qc.v1` (`schemas/vocal_production.py`, `workflow/vocal_production.py`)
+- Kept strictly separate from `recipe.v1` mastering contracts; restricts `input_mode` to `"isolated_vocal" | "supplied_vocal_stem"`.
+- Supports `restoration_chain` (`noise_reduction`, `de_hum`, `de_click`, `de_clip`), optional `pitch_correction` (`pitch_correct`), `tonal_dynamics_chain`, parallel `effects_sends` (`vocal_doubler`, `vocal_reverb`, `vocal_delay`, `ducking`), and headroom-preserving `VocalExportSettings` (`target_peak_headroom_dbfs`, `tail_policy`).

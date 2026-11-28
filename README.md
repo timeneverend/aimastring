@@ -32,6 +32,9 @@ mastercli verify mastered.wav --target-lufs -14.0
 mastercli batch path/to/album_folder/
 mastercli benchmark --extended --ffmpeg --out benchmark_report.json
 mastercli listening-test path/to/mix.wav path/to/mastered.wav --mode impairment_preference
+mastercli stems path/to/vocal.wav path/to/inst.wav --out stem_master.wav --sidechain-duck
+mastercli vocal-analyze path/to/dry_vocal.wav --out vocal_analysis.json --prompt-out vocal_prompt.txt
+mastercli vocal-produce path/to/dry_vocal.wav --recipe vocal_recipe.json --out produced_vocal.wav
 mastercli inspect-vst3 "C:/Program Files/Common Files/VST3/ZL Equalizer.vst3"
 ```
 

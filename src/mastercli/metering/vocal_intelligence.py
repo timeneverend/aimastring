@@ -118,6 +118,36 @@ VOCAL_PROCESSING_PROFILES: dict[str, dict[str, Any]] = {
         "required_qc_checks": ["sibilance_delta_db", "presence_delta_db"],
         "bypass_conditions": {"resonance": "no_midrange_resonances_detected"},
     },
+    "cinematic_atmospheric": {
+        "intended_input_type": "isolated_vocal | supplied_vocal_stem",
+        "objective": "Lush spacious vocal tail with ducked dark hall reverb and preserved dry articulation.",
+        "processor_order": ["pre_stage", "noise_reduction", "eq", "deesser", "bus_comp", "vocal_reverb", "vocal_delay"],
+        "activation_criteria": "Use for cinematic/ambient isolated vocals requesting spacious depth.",
+        "conservative_ranges": {"reverb_decay_sec": [2.0, 4.5], "reverb_wet_level": [0.15, 0.35], "duck_max_db": [3.0, 8.0]},
+        "risks": ["Excessive un-ducked reverb washes out consonant intelligibility and clogs midrange."],
+        "required_qc_checks": ["mono_compatibility", "peak_headroom_dbfs", "effect_tail_behavior"],
+        "bypass_conditions": {"vocal_reverb": "existing_room_reverb_high"},
+    },
+    "spacious_ballad": {
+        "intended_input_type": "isolated_vocal | supplied_vocal_stem",
+        "objective": "Warm, intimate lead with smooth plate reverb and gentle tempo-synced slap/quarter delay.",
+        "processor_order": ["pre_stage", "vocal_leveler", "eq", "deesser", "bus_comp", "vocal_reverb", "vocal_delay"],
+        "activation_criteria": "Use for expressive ballads where phrase dynamics and smooth tails matter.",
+        "conservative_ranges": {"reverb_decay_sec": [1.4, 2.8], "delay_mix": [0.08, 0.2], "comp_ratio": [1.8, 3.0]},
+        "risks": ["Heavy leveling or fast compression flattens emotional ballad crescendos."],
+        "required_qc_checks": ["phrase_dynamic_spread_delta_db", "sibilance_delta_db"],
+        "bypass_conditions": {"vocal_delay": "bpm_not_provided"},
+    },
+    "transparent_restoration": {
+        "intended_input_type": "isolated_vocal | supplied_vocal_stem",
+        "objective": "Clean recording defects (hum, clicks, mild clipping, steady noise) with minimal tonal change.",
+        "processor_order": ["de_clip", "de_hum", "de_click", "noise_reduction", "pre_stage"],
+        "activation_criteria": "Use when analysis detects hum, impulsive clicks, flat-top clipping, or elevated noise floor.",
+        "conservative_ranges": {"noise_reduction_db": [4.0, 12.0], "de_hum_max_db": [6.0, 18.0]},
+        "risks": ["Over-denoising introduces musical noise and strips quiet consonant tails."],
+        "required_qc_checks": ["estimated_noise_reduction_db", "harmonic_preservation", "repaired_regions"],
+        "bypass_conditions": {"de_hum": "hum_confidence < 0.6", "de_clip": "hard_clipped_samples == 0"},
+    },
 }
 
 

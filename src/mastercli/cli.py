@@ -79,6 +79,18 @@ def main(argv: list[str] | None = None) -> int:
     p_st.add_argument("--sidechain-max-cut-db", type=float, default=1.5)
     p_st.add_argument("--no-optimize", action="store_true")
 
+    p_va = sub.add_parser("vocal-analyze", help="Analyze an isolated vocal recording (restoration, pitch, phrases).")
+    p_va.add_argument("input_wav", help="Isolated vocal WAV file.")
+    p_va.add_argument("--key", default=None, help="Optional musical key (e.g. C, F#, A).")
+    p_va.add_argument("--scale", choices=["chromatic", "major", "minor"], default="chromatic")
+    p_va.add_argument("--out", required=True, help="Output vocal_analysis.v1 JSON.")
+    p_va.add_argument("--prompt-out", default="", help="Optional vocal production AI prompt text file.")
+
+    p_vp = sub.add_parser("vocal-produce", help="Process an isolated vocal using a strict vocal_recipe.v1 JSON.")
+    p_vp.add_argument("input_wav", help="Isolated vocal WAV file.")
+    p_vp.add_argument("--recipe", required=True, help="vocal_recipe.v1 JSON file.")
+    p_vp.add_argument("--out", required=True, help="Output processed vocal stem WAV.")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "analyze":
@@ -194,6 +206,25 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(rep["qc"], indent=2))
         return 0 if rep["qc"]["status"] != "FAIL" else 1
+
+    if args.cmd == "vocal-analyze":
+        from mastercli.workflow.vocal_production import analyze_isolated_vocal, build_vocal_production_prompt
+
+        rep = analyze_isolated_vocal(args.input_wav, key=args.key, scale=args.scale)
+        Path(args.out).write_text(json.dumps(rep, indent=2), encoding="utf-8")
+        print(f"Saved vocal analysis -> {args.out}")
+        if args.prompt_out:
+            Path(args.prompt_out).write_text(build_vocal_production_prompt(rep), encoding="utf-8")
+            print(f"Saved vocal prompt -> {args.prompt_out}")
+        return 0
+
+    if args.cmd == "vocal-produce":
+        from mastercli.workflow.vocal_production import run_vocal_production, sanitize_vocal_recipe_text
+
+        rec = sanitize_vocal_recipe_text(Path(args.recipe).read_text(encoding="utf-8"))
+        qc = run_vocal_production(args.input_wav, rec, args.out)
+        print(json.dumps(qc, indent=2))
+        return 0 if qc["status"] == "PASS" else 1
 
     return 0
 
