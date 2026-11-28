@@ -33,6 +33,11 @@ ALL_SUPPORTED_MODULES: tuple[str, ...] = (
     "spectral_balance",
     "imager",
     "dynamic_stereo",
+    "vocal_leveler",
+    "expander",
+    "vocal_presence",
+    "plosive_control",
+    "breath_control",
     "clipper",
     "limiter",
 )
@@ -1029,6 +1034,25 @@ def build_processor_guidance(
             tradeoffs="Lower `max_gr_db` (3.0-4.5 dB) prioritizes transient integrity over forcing loudness.",
         )
     )
+
+    for v_mod, v_reason in (
+        ("vocal_leveler", "Isolated vocal / stem leveling only; bypass on stereo mixes."),
+        ("expander", "Bypassed by default; enable only for isolated vocal noise-floor control."),
+        ("vocal_presence", "Bypassed by default; enable only when vocal clarity/presence evidence supports it."),
+        ("plosive_control", "Bypassed by default; enable only when isolated vocal plosive bursts are detected."),
+        ("breath_control", "Bypassed by default; enable only on isolated vocals with excessive breath level."),
+    ):
+        guidance.append(
+            ProcessorGuidanceItem(
+                module=v_mod,
+                action="bypass_recommended",
+                priority="optional",
+                confidence=0.90,
+                rationale=v_reason,
+                conservative_starting_params={},
+                tradeoffs="Keep bypassed unless explicitly justified by input_mode and measured evidence.",
+            )
+        )
 
     return guidance
 

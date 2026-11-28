@@ -4,6 +4,13 @@ from typing import Annotated, Literal, Optional, Union
 from pydantic import Field
 from mastercli.schemas.compat import StrictModel
 from mastercli.schemas.effects import (DeesserModule, ClipperModule, MultibandModule, ResonanceModule, TransientModule, UpwardModule, ExciterModule, LowEndModule, SpectralBalanceModule, DynamicStereoModule)
+from mastercli.schemas.vocal import (
+    BreathControlModule,
+    ExpanderModule,
+    PlosiveControlModule,
+    VocalLevelerModule,
+    VocalPresenceModule,
+)
 
 
 class PreStageParams(StrictModel):
@@ -23,6 +30,14 @@ class EqBand(StrictModel):
     dynamic_threshold_db: float = -30.0
     dynamic_attack_ms: float = 10.0
     dynamic_release_ms: float = 100.0
+    dynamic_ratio: float = 2.0
+    dynamic_knee_db: float = 3.0
+    dynamic_detector: Literal["peak", "rms"] = "rms"
+    dynamic_mode: Literal["absolute", "relative"] = "absolute"
+    dynamic_det_freq_hz: Optional[float] = None
+    dynamic_det_q: Optional[float] = None
+    dynamic_stereo_link: float = 1.0
+    dynamic_sidechain: Literal["internal", "external"] = "internal"
 
 
 class EqParams(StrictModel):
@@ -43,14 +58,26 @@ class BusCompParams(StrictModel):
     detector: Literal["peak", "rms"] = "peak"
     max_gr_db: float = 6.0
     auto_gain: bool = False
+    rms_window_ms: float = 10.0
+    peak_hold_ms: float = 1.5
+    program_dependent_release: bool = False
+    dual_stage_release: bool = False
+    sc_band_hz: Optional[float] = None
+    sc_band_gain_db: float = 0.0
+    stereo_link: float = 1.0
 
 
 class SaturationParams(StrictModel):
-    mode: Literal["tape", "tube", "soft_clip"] = "tape"
+    mode: Literal["tape", "tube", "soft_clip", "odd", "even", "mixed"] = "tape"
     drive_db: float = 1.5
     mix: float = 0.25
     oversample: Literal[2, 4, 8] = 4
     auto_gain: bool = False
+    input_hpf_hz: float = 0.0
+    input_lpf_hz: float = 0.0
+    output_hpf_hz: float = 0.0
+    output_lpf_hz: float = 0.0
+    band_focus: Literal["full", "low_mid_warmth", "mid_density", "upper_presence", "high_air"] = "full"
 
 
 class ImagerParams(StrictModel):
@@ -116,6 +143,7 @@ ChainModule = Annotated[
         ImagerModule,
         LimiterModule,
         DeesserModule, ClipperModule, MultibandModule, ResonanceModule, TransientModule, UpwardModule, ExciterModule, LowEndModule, SpectralBalanceModule, DynamicStereoModule,
+        VocalLevelerModule, ExpanderModule, VocalPresenceModule, PlosiveControlModule, BreathControlModule,
     ],
     Field(discriminator="module"),
 ]
@@ -159,6 +187,8 @@ class PerceptualOptimizationConfig(StrictModel):
 class MasteringRecipe(StrictModel):
     schema_version: Literal["recipe.v1"] = "recipe.v1"
     rationale: str = ""
+    input_mode: Literal["stereo_mix", "stereo_proxy", "isolated_vocal", "supplied_vocal_stem"] = "stereo_mix"
+    codec_policy: Literal["advisory", "required"] = "advisory"
     chain: list[ChainModule]
     export: ExportSettings = Field(default_factory=ExportSettings)
     perceptual_optimization: Optional[PerceptualOptimizationConfig] = None

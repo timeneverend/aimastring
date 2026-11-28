@@ -14,10 +14,10 @@ Includes:
    - Weigh perceptual trade-offs (loudness push vs transient smearing, flat-top limiting, and 2–5 kHz ear-canal listening fatigue).
    - Keep `limiter` last (`bypass: false`, `ceiling_dbtp <= -1.0`), noting that the local optimizer adjusts only final limiter trim/ceiling unless `perceptual_optimization` is explicitly authorized.
 2. **Allowed Enum Values & Parameter Bounds**.
-3. **Musical & Psychoacoustic Intelligence Brief**: Compact digest of `feasibility`, `psychoacoustics` (ERB/Cam centroid, warmth-vs-glare, Bark balance), `masking_intelligence`, `perceptual_dynamics`, experimental `listening_fatigue` factors, `musical_sections`, `mastering_diagnostics`, and `processor_guidance`.
+3. **Musical & Psychoacoustic Intelligence Brief**: Compact digest of `feasibility`, `psychoacoustics` (ERB/Cam centroid, warmth-vs-glare, Bark balance), `masking_intelligence`, `perceptual_dynamics`, experimental `listening_fatigue` factors, `musical_sections`, `mastering_diagnostics`, `processor_guidance`, `vocal_intelligence` (`input_mode`, sibilance/plosive counts, findings), and conditional `VOCAL_PROCESSING_PROFILES`.
 4. **`RECIPE.V1 SKELETON`**: Strict-valid minimal `recipe.v1` JSON block (zero guardrail warnings).
 5. **`INPUT ANALYSIS`**: Compact, filename-redacted `analysis.v1` JSON.
-6. **`FULL RECIPE SCHEMA`**: Authoritative JSON Schema for all 16 supported processors and optional `perceptual_optimization`.
+6. **`FULL RECIPE SCHEMA`**: Authoritative JSON Schema for all 21 supported processors and optional `perceptual_optimization`.
 
 ## 2. Pass 2 — Self-Contained Perceptual & Section-Aware QC Refinement Prompt (`Copy QC Delta for Pass 2`)
 Generated when clicking **Copy QC Delta for Pass 2** in the UI QC Report tab.

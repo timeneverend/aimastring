@@ -68,6 +68,17 @@ def main(argv: list[str] | None = None) -> int:
     p_lt.add_argument("--duration", type=float, default=12.0)
     p_lt.add_argument("--out", default="", help="Output folder (defaults to <master_dir>/listening_test).")
 
+    p_st = sub.add_parser("stems", help="Process aligned vocal + instrumental stems with optional sidechain ducking.")
+    p_st.add_argument("vocal_wav", help="Aligned vocal stem WAV.")
+    p_st.add_argument("inst_wav", help="Aligned instrumental stem WAV.")
+    p_st.add_argument("--out", required=True, help="Output mastered WAV.")
+    p_st.add_argument("--vocal-recipe", default="", help="Optional vocal stem recipe.v1 JSON.")
+    p_st.add_argument("--inst-recipe", default="", help="Optional instrumental stem recipe.v1 JSON.")
+    p_st.add_argument("--master-recipe", default="", help="Optional shared master recipe.v1 JSON.")
+    p_st.add_argument("--sidechain-duck", action="store_true", help="Enable conservative vocal-triggered dynamic EQ.")
+    p_st.add_argument("--sidechain-max-cut-db", type=float, default=1.5)
+    p_st.add_argument("--no-optimize", action="store_true")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "analyze":
@@ -163,6 +174,26 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(pack, indent=2))
         return 0
+
+    if args.cmd == "stems":
+        from mastercli.workflow.stem_processing import process_aligned_stems
+
+        v_rec = sanitize_recipe_text(Path(args.vocal_recipe).read_text(encoding="utf-8")).recipe if args.vocal_recipe else None
+        i_rec = sanitize_recipe_text(Path(args.inst_recipe).read_text(encoding="utf-8")).recipe if args.inst_recipe else None
+        m_rec = sanitize_recipe_text(Path(args.master_recipe).read_text(encoding="utf-8")).recipe if args.master_recipe else None
+        rep = process_aligned_stems(
+            args.vocal_wav,
+            args.inst_wav,
+            args.out,
+            vocal_recipe=v_rec,
+            inst_recipe=i_rec,
+            master_recipe=m_rec,
+            enable_vocal_sidechain_ducking=bool(args.sidechain_duck),
+            sidechain_max_cut_db=float(args.sidechain_max_cut_db),
+            optimize=not args.no_optimize,
+        )
+        print(json.dumps(rep["qc"], indent=2))
+        return 0 if rep["qc"]["status"] != "FAIL" else 1
 
     return 0
 

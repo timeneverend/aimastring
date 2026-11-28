@@ -6,7 +6,16 @@ from scipy.signal import butter, fftconvolve, firwin2, freqz, lfilter, sosfilt, 
 
 from .effects import Effect
 from .oversampling import apply_oversampled_chunked
-from .pro import amp, compensation, compress, crossover, dynamic_band, limit
+from .pro import (
+    amp,
+    compensation,
+    compress,
+    compress_with_telemetry,
+    crossover,
+    dynamic_band,
+    dynamic_eq_band,
+    limit,
+)
 
 
 def _apply_linear_phase_bands(z: np.ndarray, bands: list, sr: int) -> np.ndarray:
@@ -93,23 +102,16 @@ class EqProcessor(Effect):
                 y = np.column_stack((mid[:, 0] + side[:, 0], mid[:, 0] - side[:, 0]))
             return compensation(x, y, sr) if getattr(p, "auto_gain", False) else y
 
+        dyn_stats: list[dict[str, float]] = []
         for band in p.bands:
             def apply_min(z: np.ndarray) -> np.ndarray:
                 b, a = _biquad_coeffs(band, sr)
                 out = lfilter(b, a, z, axis=0)
                 if band.dynamic_db:
-                    if band.type != "bell":
-                        raise ValueError("Dynamic EQ requires a minimum-phase bell band")
-                    out = dynamic_band(
-                        out,
-                        sr,
-                        band.freq_hz,
-                        band.q,
-                        band.dynamic_threshold_db,
-                        band.dynamic_db,
-                        band.dynamic_attack_ms,
-                        band.dynamic_release_ms,
-                    )
+                    if band.type not in ("bell", "low_shelf", "high_shelf"):
+                        raise ValueError("Dynamic EQ requires a minimum-phase bell or shelf band")
+                    out, d_stat = dynamic_eq_band(out, sr, band)
+                    dyn_stats.append(d_stat)
                 return out
 
             if band.channel == "stereo":
@@ -122,6 +124,8 @@ class EqProcessor(Effect):
                 else:
                     side = apply_min(side[:, None])[:, 0]
                 y = np.column_stack((mid + side, mid - side))
+        if dyn_stats:
+            self.stats = {"dynamic_bands": dyn_stats}
         return compensation(x, y, sr) if getattr(p, "auto_gain", False) else y
 
 
@@ -129,8 +133,8 @@ class BusCompProcessor(Effect):
     name = "bus_comp"
 
     def process(self, x: np.ndarray, sr: int) -> np.ndarray:
-        y, gr = compress(x, sr, self.params)
-        self.stats = {"max_gain_reduction_db": gr}
+        y, stats = compress_with_telemetry(x, sr, self.params)
+        self.stats = stats
         return y
 
 
@@ -143,25 +147,68 @@ class SaturationProcessor(Effect):
             return x.copy()
         drive = float(amp(p.drive_db))
 
+        # Optional frequency-selective band focus
+        focus = getattr(p, "band_focus", "full")
+        in_hpf = float(getattr(p, "input_hpf_hz", 0.0))
+        in_lpf = float(getattr(p, "input_lpf_hz", 0.0))
+        out_hpf = float(getattr(p, "output_hpf_hz", 0.0))
+        out_lpf = float(getattr(p, "output_lpf_hz", 0.0))
+        if focus == "low_mid_warmth" and in_lpf <= 0.0:
+            in_lpf = 600.0
+        elif focus == "mid_density":
+            if in_hpf <= 0.0:
+                in_hpf = 300.0
+            if in_lpf <= 0.0:
+                in_lpf = 3000.0
+        elif focus == "upper_presence":
+            if in_hpf <= 0.0:
+                in_hpf = 2000.0
+            if in_lpf <= 0.0:
+                in_lpf = 7000.0
+        elif focus == "high_air" and in_hpf <= 0.0:
+            in_hpf = 6500.0
+
+        src = x.copy()
+        if in_hpf > 20.0:
+            src = sosfilt(butter(2, min(in_hpf, sr * 0.45), fs=sr, btype="highpass", output="sos"), src, axis=0)
+        if in_lpf > 20.0 and in_lpf < sr * 0.48:
+            src = sosfilt(butter(2, in_lpf, fs=sr, btype="lowpass", output="sos"), src, axis=0)
+
         def _waveshape(u_raw: np.ndarray) -> np.ndarray:
             up = u_raw * drive
             if p.mode == "tube":
                 return np.tanh(up + 0.08 * up * up) / drive
             if p.mode == "soft_clip":
                 return (up / np.sqrt(1.0 + up * up)) / drive
+            if p.mode == "even":
+                # Asymmetric soft-shaper emphasizing 2nd-order even harmonics
+                return np.tanh(up + 0.18 * (up * up)) / drive
+            if p.mode == "mixed":
+                return (0.65 * np.tanh(up) + 0.35 * np.tanh(up + 0.14 * up * up)) / drive
             return np.tanh(up) / drive
 
-        wet = apply_oversampled_chunked(x, p.oversample, _waveshape)
-        if p.mode == "tube":
+        wet = apply_oversampled_chunked(src, p.oversample, _waveshape)
+        if p.mode in ("tube", "even", "mixed"):
             # Dynamic zero-phase 5 Hz DC blocker removes signal-dependent rectified DC without polluting silent sections
             if len(wet) > 32:
                 sos_dc = butter(2, min(5.0, sr * 0.05), fs=sr, btype="highpass", output="sos")
                 pad_n = min(len(wet) - 1, max(16, round(sr * 0.05)))
-                wet_ac = sosfiltfilt(sos_dc, wet - x, axis=0, padlen=pad_n)
-                wet = x + wet_ac
+                wet_ac = sosfiltfilt(sos_dc, wet - src, axis=0, padlen=pad_n)
+                wet_ac -= np.mean(wet_ac, axis=0, keepdims=True)
+                wet = src + wet_ac
             else:
-                wet -= wet.mean(axis=0, keepdims=True) - x.mean(axis=0, keepdims=True)
-        y = x * (1.0 - p.mix) + wet * p.mix
+                wet -= wet.mean(axis=0, keepdims=True) - src.mean(axis=0, keepdims=True)
+
+        if out_hpf > 20.0:
+            wet = sosfilt(butter(2, min(out_hpf, sr * 0.45), fs=sr, btype="highpass", output="sos"), wet, axis=0)
+        if out_lpf > 20.0 and out_lpf < sr * 0.48:
+            wet = sosfilt(butter(2, out_lpf, fs=sr, btype="lowpass", output="sos"), wet, axis=0)
+
+        if focus != "full" or in_hpf > 20.0 or in_lpf > 20.0:
+            # Parallel harmonic delta blend so unfiltered bands remain intact
+            y = x + (wet - src) * p.mix
+        else:
+            y = x * (1.0 - p.mix) + wet * p.mix
         return compensation(x, y, sr) if getattr(p, "auto_gain", False) else y
 
 

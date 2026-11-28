@@ -19,6 +19,7 @@ from mastercli.metering.spectral import (
     compute_loudness_distribution,
     compute_spectral_intelligence,
     compute_transient_analysis,
+    compute_unified_spectrum,
 )
 from mastercli.schemas.analysis import LoudnessMetrics, SpectrumBands, StereoMetrics
 from mastercli.schemas.compat import dump_model
@@ -37,31 +38,8 @@ BAND_DEFS: dict[str, tuple[float, float]] = dict(BROAD_8_BANDS)
 
 
 def compute_band_spectrum_rel_mean(audio: np.ndarray, sr: int) -> dict[str, float]:
-    """Compute the 8-band mean-relative FFT power spectrum (dB) matching analysis.v1."""
-    mono = 0.5 * (audio[:, 0] + audio[:, 1])
-    n_fft = 16384
-    step = n_fft // 2
-    window = np.hanning(n_fft)
-    psd = np.zeros(n_fft // 2 + 1, dtype=np.float64)
-    count = 0
-    for start in range(0, max(1, len(mono) - n_fft + 1), step):
-        seg = mono[start : start + n_fft]
-        if len(seg) < n_fft:
-            seg = np.pad(seg, (0, n_fft - len(seg)))
-        mag = np.abs(np.fft.rfft(seg * window)) ** 2
-        psd += mag
-        count += 1
-    psd /= max(1, count)
-    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
-    db_spec = 10.0 * np.log10(psd + 1e-18)
-
-    raw_bands: dict[str, float] = {}
-    for band_name, (lo, hi) in BAND_DEFS.items():
-        mask = (freqs >= lo) & (freqs < min(hi, sr * 0.49))
-        raw_bands[band_name] = float(np.mean(db_spec[mask])) if np.any(mask) else -90.0
-
-    mean_db = float(np.mean(list(raw_bands.values())))
-    return {k: round(v - mean_db, 2) for k, v in raw_bands.items()}
+    """Compute the 8-band mean-relative stereo channel-power spectrum (dB) matching analysis.v1."""
+    return dict(compute_unified_spectrum(audio, sr).eight_band_stereo_rel_db)
 
 
 def compute_reference_delta_from_arrays(

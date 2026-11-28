@@ -347,3 +347,47 @@ class SectionQcSummary(StrictModel):
     sections: list[SectionQcComparison] = Field(default_factory=list)
     flagged_issues: list[str] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
+
+
+class VocalRegionMetric(StrictModel):
+    region_id: str
+    low_hz: float
+    high_hz: float
+    available: bool = True
+    rel_db: Optional[float] = None
+    abs_dbfs: Optional[float] = None
+    mid_dbfs: Optional[float] = None
+    side_to_mid_db: Optional[float] = None
+
+
+class VocalFinding(StrictModel):
+    finding_id: str
+    input_mode: Literal["stereo_proxy", "isolated_vocal", "supplied_vocal_stem", "estimated_vocal_stem"]
+    description: str
+    supporting_measurements: dict[str, float] = Field(default_factory=dict)
+    frequency_range_hz: list[float] = Field(default_factory=list)
+    time_ranges_sec: list[list[float]] = Field(default_factory=list)
+    severity: Literal["info", "advisory", "moderate", "high"] = "advisory"
+    confidence: float
+    confidence_basis: str = "heuristic_explicit"
+    suggested_processors: list[str] = Field(default_factory=list)
+    potential_risks: list[str] = Field(default_factory=list)
+    limitations: str = ""
+
+
+class VocalIntelligenceAnalysis(StrictModel):
+    input_mode: Literal["stereo_proxy", "isolated_vocal", "supplied_vocal_stem", "estimated_vocal_stem"] = "stereo_proxy"
+    is_silent: bool = False
+    vocal_harmonic_likelihood: float = 0.0
+    center_energy_ratio: float = 0.0
+    stereo_consistency: float = 1.0
+    noise_floor_dbfs: float = -120.0
+    phrase_dynamic_spread_db: float = 0.0
+    transient_articulation_db: float = 0.0
+    sibilance_burst_count: int = 0
+    sibilance_burst_density_per_sec: float = 0.0
+    plosive_burst_count: int = 0
+    breath_candidate_count: int = 0
+    region_metrics: dict[str, VocalRegionMetric] = Field(default_factory=dict)
+    findings: list[VocalFinding] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)

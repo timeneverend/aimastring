@@ -23,3 +23,11 @@ config/settings.local.json
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Upgrade backups, temporary candidates, and caches
+*_backup*/
+*.tmp
+*.bak
+.mastercli_cache/
+*.passport.json
+*.stem_qc.json

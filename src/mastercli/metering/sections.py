@@ -15,45 +15,11 @@ from mastercli.schemas.intelligence import (
 
 
 def _fast_slice_spectrum_8band(seg: np.ndarray, sr: int) -> dict[str, float]:
-    n = len(seg)
-    mono = 0.5 * (seg[:, 0] + (seg[:, 1] if seg.shape[1] > 1 else seg[:, 0]))
-    if n < 32 or float(np.max(np.abs(mono))) < 1e-7:
+    from mastercli.metering.spectral import compute_unified_spectrum
+
+    if len(seg) < 32 or float(np.max(np.abs(seg))) < 1e-7:
         return {k: 0.0 for k in BROAD_8_BANDS}
-
-    n_fft = min(8192, max(64, 1 << int(np.floor(np.log2(n)))))
-    win = np.hanning(n_fft)
-    win_sq = max(1e-9, float(np.sum(win * win)))
-    weights = _single_sided_power_weights(n_fft, win_sq)
-    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
-
-    step = max(1, n_fft // 2)
-    if n <= n_fft:
-        starts = np.array([0], dtype=int)
-    else:
-        n_poss = (n - n_fft) // step + 1
-        starts = (
-            np.linspace(0, n - n_fft, 32, dtype=int)
-            if n_poss > 32
-            else np.arange(0, n - n_fft + 1, step, dtype=int)
-        )
-
-    psd = np.zeros(len(freqs), dtype=np.float64)
-    for st in starts:
-        chunk = mono[st : st + n_fft]
-        if len(chunk) < n_fft:
-            chunk = np.pad(chunk, (0, n_fft - len(chunk)))
-        psd += (np.abs(np.fft.rfft(chunk * win)) ** 2) * weights
-    psd /= max(1, len(starts))
-
-    raw: dict[str, float] = {}
-    for bname, (lo, hi) in BROAD_8_BANDS.items():
-        mask = (freqs >= lo) & (freqs < min(hi, 0.49 * sr))
-        raw[bname] = float(max(FLOOR, 10.0 * np.log10(max(float(np.sum(psd[mask])), 1e-15)))) if np.any(mask) else FLOOR
-
-    mean_v = float(np.mean(list(raw.values())))
-    if mean_v <= -118.0:
-        return {k: 0.0 for k in BROAD_8_BANDS}
-    return {k: round(v - mean_v, 2) for k, v in raw.items()}
+    return compute_unified_spectrum(seg, sr, n_fft_max=8192, max_windows=32).eight_band_stereo_rel_db
 
 
 def _measure_section_slice(

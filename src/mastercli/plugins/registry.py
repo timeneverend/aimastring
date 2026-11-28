@@ -126,6 +126,23 @@ def build_processor_for_module(
                 or mod.params.max_gr_db != 6
                 or mod.params.knee_db != 4
                 or mod.params.sc_hpf_hz != 100
+                or getattr(mod.params, "rms_window_ms", 10.0) != 10.0
+                or getattr(mod.params, "peak_hold_ms", 1.5) != 1.5
+                or getattr(mod.params, "program_dependent_release", False)
+                or getattr(mod.params, "dual_stage_release", False)
+                or getattr(mod.params, "sc_band_hz", None) is not None
+                or getattr(mod.params, "stereo_link", 1.0) != 1.0
+            )
+        )
+        or (
+            mod.module == "saturation"
+            and (
+                mod.params.mode not in ("tape", "tube", "soft_clip")
+                or getattr(mod.params, "band_focus", "full") != "full"
+                or getattr(mod.params, "input_hpf_hz", 0.0) > 0.0
+                or getattr(mod.params, "input_lpf_hz", 0.0) > 0.0
+                or getattr(mod.params, "output_hpf_hz", 0.0) > 0.0
+                or getattr(mod.params, "output_lpf_hz", 0.0) > 0.0
             )
         )
     ):

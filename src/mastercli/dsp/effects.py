@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 
 from .oversampling import apply_oversampled_chunked
-from .pro import amp, clip, compress, crossover, db, detector, dynamic_band, smooth, spectral_suppress
+from .pro import amp, clip, compress, crossover, db, deess_pro, detector, dynamic_band, smooth, spectral_suppress
 
 
 class Effect:
@@ -19,8 +19,9 @@ class Deesser(Effect):
     name = "deesser"
 
     def process(self, x: np.ndarray, sr: int) -> np.ndarray:
-        p = self.params
-        return dynamic_band(x, sr, p.freq_hz, p.q, p.threshold_db, -p.max_cut_db, p.attack_ms, p.release_ms)
+        y, stats = deess_pro(x, sr, self.params)
+        self.stats = stats
+        return y
 
 
 class Clipper(Effect):
@@ -84,13 +85,47 @@ class Exciter(Effect):
     name = "exciter"
 
     def process(self, x: np.ndarray, sr: int) -> np.ndarray:
+        from scipy.signal import butter, sosfilt, sosfiltfilt
+
         p = self.params
         if p.mix == 0.0 or p.drive_db == 0.0 or len(x) == 0:
             return x.copy()
         _, high = crossover(x, sr, p.crossover_hz)
         drive = float(amp(p.drive_db))
-        # Difference from the linear signal in precision oversampled domain, not a second full-band copy.
-        delta = apply_oversampled_chunked(high, p.oversample, lambda up: np.tanh(up * drive) / drive - up)
+        mode = str(getattr(p, "mode", "mixed"))
+
+        def _shape_delta(up: np.ndarray) -> np.ndarray:
+            u = up * drive
+            if mode == "odd":
+                shaped = np.tanh(u) / drive
+            elif mode == "even":
+                shaped = np.tanh(u + 0.18 * u * u) / drive
+            else:
+                shaped = (0.65 * np.tanh(u) + 0.35 * np.tanh(u + 0.14 * u * u)) / drive
+            return shaped - up
+
+        delta = apply_oversampled_chunked(high, p.oversample, _shape_delta)
+        if mode in ("even", "mixed") and len(delta) > 32:
+            sos_dc = butter(2, min(15.0, sr * 0.05), fs=sr, btype="highpass", output="sos")
+            pad_n = min(len(delta) - 1, max(16, round(sr * 0.05)))
+            delta = sosfiltfilt(sos_dc, delta, axis=0, padlen=pad_n)
+
+        if bool(getattr(p, "preserve_fundamental", True)):
+            # Remove fundamental attenuation caused by compressive waveshaping (tanh(u)/drive - u)
+            # by high-passing the harmonic delta above 1.5x crossover_hz (where 2nd/3rd harmonics live).
+            harm_hp = min(float(p.crossover_hz) * 1.5, sr * 0.43)
+            _, delta = crossover(delta, sr, harm_hp)
+
+        out_lpf = float(getattr(p, "output_lpf_hz", 0.0))
+        if out_lpf > 100.0 and out_lpf < sr * 0.48:
+            delta = sosfilt(butter(2, out_lpf, fs=sr, btype="lowpass", output="sos"), delta, axis=0)
+
+        if bool(getattr(p, "sibilance_guard", False)):
+            # Gentle dynamic ceiling on 5-10 kHz harmonic additions
+            sib_env = detector(delta, sr, 2.0, 50.0, "rms")
+            guard_gr = np.clip((db(sib_env) - (-24.0)) * 0.5, 0.0, 6.0)
+            delta = delta * amp(-guard_gr)[:, None]
+
         return x + p.mix * delta
 
 
@@ -115,25 +150,19 @@ class SpectralBalance(Effect):
 
     def process(self, x: np.ndarray, sr: int) -> np.ndarray:
         from types import SimpleNamespace
-        from scipy.signal import lfilter, welch
+        from scipy.signal import lfilter
+        from mastercli.metering.spectral import BROAD_8_BANDS, compute_unified_spectrum
         from .processors import _biquad_coeffs
 
         p = self.params
         if len(x) < 128 or p.strength == 0.0 or p.max_change_db == 0.0:
             return x.copy()
-        # Eight relative bands matching analysis.v1. The target is never inferred from genre.
-        f, power = welch(x, fs=sr, nperseg=min(16384, len(x)), axis=0)
-        power = power.mean(axis=1)
-        edges = [20, 60, 150, 400, 1000, 3000, 6000, 12000, 20000]
-        vals = []
-        available = []
-        for lo, hi in zip(edges, edges[1:]):
-            m = (f >= lo) & (f < min(hi, sr * 0.49))
-            available.append(bool(m.any()))
-            vals.append(float(np.mean(10.0 * np.log10(np.maximum(power[m], 1e-20)))) if m.any() else -100.0)
-        mask = np.array(available)
-        vals_arr = np.array(vals)
-        target = np.array(p.target_relative_db)
+        # Unified 8-band stereo channel-power measurement matching analysis.v1 and ref_match.py.
+        uni = compute_unified_spectrum(x, sr, n_fft_max=16384, max_windows=128)
+        band_names = list(BROAD_8_BANDS.keys())
+        mask = np.array([uni.eight_band_available[b] for b in band_names], dtype=bool)
+        vals_arr = np.array([uni.eight_band_stereo_rel_db[b] for b in band_names], dtype=np.float64)
+        target = np.array(p.target_relative_db, dtype=np.float64)
         if not mask.any() or not np.isfinite(target).all():
             return x.copy()
         vals_arr -= vals_arr[mask].mean()
@@ -141,14 +170,15 @@ class SpectralBalance(Effect):
         delta = np.clip((target - vals_arr) * p.strength, -p.max_change_db, p.max_change_db)
         y = x.copy()
         changes = []
-        for i, (lo, hi) in enumerate(zip(edges, edges[1:])):
+        for i, bname in enumerate(band_names):
             if not mask[i]:
                 continue
+            lo, hi = BROAD_8_BANDS[bname]
             center = np.sqrt(lo * hi)
             b, a = _biquad_coeffs(SimpleNamespace(freq_hz=center, q=0.8, type="bell", gain_db=delta[i]), sr)
             y = lfilter(b, a, y, axis=0)
             changes.append({"freq_hz": float(center), "gain_db": float(delta[i])})
-        self.stats = {"suggested_band_changes": changes}
+        self.stats = {"suggested_band_changes": changes, "available_bands": uni.eight_band_available}
         return y
 
 
@@ -170,3 +200,7 @@ class DynamicStereo(Effect):
 
 
 EFFECTS.update({p.name: p for p in (LowEnd, SpectralBalance, DynamicStereo)})
+
+from .vocal import VOCAL_EFFECTS  # noqa: E402
+
+EFFECTS.update(VOCAL_EFFECTS)

@@ -17,6 +17,7 @@ from mastercli.schemas.intelligence import (
     SourceFingerprint,
     SpectralIntelligence,
     TransientAnalysis,
+    VocalIntelligenceAnalysis,
 )
 
 
@@ -93,3 +94,4 @@ class AnalysisReport(StrictModel):
     processor_guidance: list[ProcessorGuidanceItem] = Field(default_factory=list)
     feasibility: Optional[MasteringFeasibility] = None
     reference_intelligence: Optional[ReferenceIntelligence] = None
+    vocal_intelligence: Optional[VocalIntelligenceAnalysis] = None

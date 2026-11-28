@@ -102,8 +102,17 @@ def sanitize_recipe_text(raw_text: str, strict: bool = False) -> SanitizeResult:
                 band.dynamic_threshold_db = _clamp(band.dynamic_threshold_db, -70, 0, f"{prefix}.dynamic_threshold_db", warnings)
                 band.dynamic_attack_ms = _clamp(band.dynamic_attack_ms, .1, 150, f"{prefix}.dynamic_attack_ms", warnings)
                 band.dynamic_release_ms = _clamp(band.dynamic_release_ms, 5, 1000, f"{prefix}.dynamic_release_ms", warnings)
-                if band.dynamic_db and (p.phase_mode != "minimum" or band.type != "bell"):
-                    raise ValueError("Dynamic EQ requires a minimum-phase bell band")
+                band.dynamic_ratio = _clamp(band.dynamic_ratio, 1.0, 20.0, f"{prefix}.dynamic_ratio", warnings)
+                band.dynamic_knee_db = _clamp(band.dynamic_knee_db, 0.0, 12.0, f"{prefix}.dynamic_knee_db", warnings)
+                band.dynamic_stereo_link = _clamp(band.dynamic_stereo_link, 0.0, 1.0, f"{prefix}.dynamic_stereo_link", warnings)
+                if band.dynamic_det_freq_hz is not None:
+                    band.dynamic_det_freq_hz = _clamp(
+                        band.dynamic_det_freq_hz, 20.0, 20000.0, f"{prefix}.dynamic_det_freq_hz", warnings
+                    )
+                if band.dynamic_det_q is not None:
+                    band.dynamic_det_q = _clamp(band.dynamic_det_q, 0.2, 12.0, f"{prefix}.dynamic_det_q", warnings)
+                if band.dynamic_db and (p.phase_mode != "minimum" or band.type not in ("bell", "low_shelf", "high_shelf")):
+                    raise ValueError("Dynamic EQ requires a minimum-phase bell or shelf band")
         elif mod.module == "bus_comp":
             p.threshold_db = _clamp(p.threshold_db, -36.0, 0.0, f"{prefix}.threshold_db", warnings)
             p.ratio = _clamp(p.ratio, 1.0, 8.0, f"{prefix}.ratio", warnings)
@@ -114,9 +123,19 @@ def sanitize_recipe_text(raw_text: str, strict: bool = False) -> SanitizeResult:
             p.knee_db = _clamp(p.knee_db, 0, 12, f"{prefix}.knee_db", warnings)
             p.sc_hpf_hz = _clamp(p.sc_hpf_hz, 0, 500, f"{prefix}.sc_hpf_hz", warnings)
             p.max_gr_db = _clamp(p.max_gr_db, 0, 12, f"{prefix}.max_gr_db", warnings)
+            p.rms_window_ms = _clamp(p.rms_window_ms, 1.0, 200.0, f"{prefix}.rms_window_ms", warnings)
+            p.peak_hold_ms = _clamp(p.peak_hold_ms, 0.0, 20.0, f"{prefix}.peak_hold_ms", warnings)
+            p.stereo_link = _clamp(p.stereo_link, 0.0, 1.0, f"{prefix}.stereo_link", warnings)
+            p.sc_band_gain_db = _clamp(p.sc_band_gain_db, -12.0, 12.0, f"{prefix}.sc_band_gain_db", warnings)
+            if p.sc_band_hz is not None:
+                p.sc_band_hz = _clamp(p.sc_band_hz, 40.0, 16000.0, f"{prefix}.sc_band_hz", warnings)
         elif mod.module == "saturation":
             p.drive_db = _clamp(p.drive_db, 0.0, 12.0, f"{prefix}.drive_db", warnings)
             p.mix = _clamp(p.mix, 0.0, 1.0, f"{prefix}.mix", warnings)
+            p.input_hpf_hz = _clamp(p.input_hpf_hz, 0.0, 10000.0, f"{prefix}.input_hpf_hz", warnings)
+            p.input_lpf_hz = _clamp(p.input_lpf_hz, 0.0, 20000.0, f"{prefix}.input_lpf_hz", warnings)
+            p.output_hpf_hz = _clamp(p.output_hpf_hz, 0.0, 10000.0, f"{prefix}.output_hpf_hz", warnings)
+            p.output_lpf_hz = _clamp(p.output_lpf_hz, 0.0, 20000.0, f"{prefix}.output_lpf_hz", warnings)
         elif mod.module == "imager":
             p.mono_below_hz = _clamp(p.mono_below_hz, 60.0, 250.0, f"{prefix}.mono_below_hz", warnings)
             p.mid_width = _clamp(p.mid_width, 0.5, 1.5, f"{prefix}.mid_width", warnings)
@@ -132,6 +151,21 @@ def sanitize_recipe_text(raw_text: str, strict: bool = False) -> SanitizeResult:
             p.max_gr_db = _clamp(p.max_gr_db, 0, 12, f"{prefix}.max_gr_db", warnings)
         elif mod.module == "resonance" and p.low_hz >= p.high_hz:
             raise ValueError("Resonance frequency range must be increasing")
+        elif mod.module in ("vocal_leveler", "breath_control") and not mod.bypass:
+            if recipe.input_mode in ("stereo_mix", "stereo_proxy"):
+                warnings.append(
+                    f"{prefix} is intended for isolated_vocal or supplied_vocal_stem; "
+                    "auto-bypassed on stereo mix to protect instrumental dynamics."
+                )
+                mod.bypass = True
+        elif mod.module == "vocal_presence" and not mod.bypass:
+            if recipe.input_mode in ("isolated_vocal", "supplied_vocal_stem"):
+                p.input_mode = "isolated_vocal"
+            else:
+                p.input_mode = "stereo_mix"
+                p.maximum_tonal_change_db = _clamp(
+                    p.maximum_tonal_change_db, 0.5, 3.0, f"{prefix}.maximum_tonal_change_db", warnings
+                )
 
     if not 8000 <= recipe.export.sample_rate_hz <= 192000:
         raise ValueError("Unsupported export sample rate")

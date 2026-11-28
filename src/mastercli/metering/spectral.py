@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 from scipy.ndimage import median_filter, uniform_filter1d
 from scipy.signal import butter, sosfilt
@@ -298,19 +300,61 @@ def _single_sided_power_weights(n_fft: int, win_sum_sq: float) -> np.ndarray:
     return weights
 
 
-def compute_spectral_intelligence(
+@dataclass
+class UnifiedSpectrum:
+    """Shared Parseval-normalized stereo, L/R, M/S, and mono-downmix spectral measurements."""
+
+    freqs: np.ndarray
+    p_left: np.ndarray
+    p_right: np.ndarray
+    p_stereo: np.ndarray
+    p_mid: np.ndarray
+    p_side: np.ndarray
+    p_mono: np.ndarray
+    cross_lr: np.ndarray
+    n_fft: int
+    sr: int
+    eight_band_stereo_dbfs: dict[str, float]
+    eight_band_stereo_rel_db: dict[str, float]
+    eight_band_mono_dbfs: dict[str, float]
+    eight_band_mono_rel_db: dict[str, float]
+    eight_band_left_rel_db: dict[str, float]
+    eight_band_right_rel_db: dict[str, float]
+    eight_band_mid_dbfs: dict[str, float]
+    eight_band_side_dbfs: dict[str, float]
+    eight_band_s2m_db: dict[str, float]
+    eight_band_available: dict[str, bool]
+
+
+def _normalize_available_8band_rel(abs_dict: dict[str, float], avail_dict: dict[str, bool]) -> dict[str, float]:
+    avail_vals = [abs_dict[b] for b in BROAD_8_BANDS if avail_dict.get(b, False)]
+    if not avail_vals:
+        return {b: 0.0 for b in BROAD_8_BANDS}
+    max_v = max(avail_vals)
+    if max_v <= -118.0:
+        return {b: 0.0 for b in BROAD_8_BANDS}
+    mean_v = float(np.mean(avail_vals))
+    return {b: (round(abs_dict[b] - mean_v, 2) if avail_dict.get(b, False) else 0.0) for b in BROAD_8_BANDS}
+
+
+def compute_unified_spectrum(
     audio: np.ndarray,
     sr: int,
-    band_crests: dict[str, float] | None = None,
-) -> SpectralIntelligence:
-    """Compute 31-band RTA, L/R & M/S spectra, frequency-dependent correlation, flux, centroid, and resonances."""
+    *,
+    n_fft_max: int = 32768,
+    max_windows: int = 128,
+) -> UnifiedSpectrum:
+    """Compute unified Parseval-normalized L/R/M/S/stereo/mono spectra and 8-band energy with availability."""
     arr = np.asarray(audio, dtype=np.float64)
     n_samples = len(arr)
-    L = arr[:, 0]
-    R = arr[:, 1] if arr.shape[1] > 1 else arr[:, 0]
+    if arr.ndim == 1:
+        L = arr
+        R = arr
+    else:
+        L = arr[:, 0]
+        R = arr[:, 1] if arr.shape[1] > 1 else arr[:, 0]
 
-    # 1. High-resolution averaged Parseval power spectrum (up to 32768-pt FFT, bounded window count)
-    target_hi = min(32768, max(64, 1 << int(np.floor(np.log2(max(64, n_samples))))))
+    target_hi = min(n_fft_max, max(64, 1 << int(np.floor(np.log2(max(64, n_samples))))))
     if n_samples < 64:
         target_hi = 64
     win_hi = np.hanning(target_hi)
@@ -321,7 +365,10 @@ def compute_spectral_intelligence(
     weights_hi = _single_sided_power_weights(target_hi, win_hi_sq)
     freqs_hi = np.fft.rfftfreq(target_hi, d=1.0 / sr)
 
-    if n_samples < target_hi:
+    if n_samples == 0:
+        zeros = np.zeros(len(freqs_hi), dtype=np.float64)
+        p_L = p_R = p_M = p_S = p_stereo = cross_LR = zeros
+    elif n_samples < target_hi:
         seg_l = np.pad(L, (0, target_hi - len(L)))
         seg_r = np.pad(R, (0, target_hi - len(R)))
         xl = np.fft.rfft(seg_l * win_hi)
@@ -333,12 +380,13 @@ def compute_spectral_intelligence(
         p_M = (np.abs(xm) ** 2) * weights_hi
         p_S = (np.abs(xs) ** 2) * weights_hi
         cross_LR = np.real(xl * np.conj(xr)) * weights_hi
+        p_stereo = 0.5 * (p_L + p_R)
     else:
         raw_step = max(1, target_hi // 2)
         n_possible = (n_samples - target_hi) // raw_step + 1
         starts_hi = (
-            np.linspace(0, n_samples - target_hi, 128, dtype=int)
-            if n_possible > 128
+            np.linspace(0, n_samples - target_hi, max_windows, dtype=int)
+            if n_possible > max_windows
             else np.arange(0, n_samples - target_hi + 1, raw_step, dtype=int)
         )
         idx_hi = starts_hi[:, None] + np.arange(target_hi, dtype=int)[None, :]
@@ -351,7 +399,93 @@ def compute_spectral_intelligence(
         p_M = np.mean(np.abs(xm) ** 2, axis=0) * weights_hi
         p_S = np.mean(np.abs(xs) ** 2, axis=0) * weights_hi
         cross_LR = np.mean(np.real(xl * np.conj(xr)), axis=0) * weights_hi
-    p_stereo = 0.5 * (p_L + p_R)
+        p_stereo = 0.5 * (p_L + p_R)
+
+    nyq_limit = 0.485 * sr
+    stereo_abs: dict[str, float] = {}
+    mono_abs: dict[str, float] = {}
+    left_abs: dict[str, float] = {}
+    right_abs: dict[str, float] = {}
+    mid_abs: dict[str, float] = {}
+    side_abs: dict[str, float] = {}
+    s2m_8: dict[str, float] = {}
+    avail_8: dict[str, bool] = {}
+
+    for bname, (lo, hi) in BROAD_8_BANDS.items():
+        if lo >= nyq_limit:
+            avail_8[bname] = False
+            stereo_abs[bname] = mono_abs[bname] = left_abs[bname] = right_abs[bname] = mid_abs[bname] = side_abs[bname] = FLOOR
+            s2m_8[bname] = 0.0
+            continue
+        mask = (freqs_hi >= lo) & (freqs_hi < min(hi, 0.49 * sr))
+        if not np.any(mask):
+            avail_8[bname] = False
+            stereo_abs[bname] = mono_abs[bname] = left_abs[bname] = right_abs[bname] = mid_abs[bname] = side_abs[bname] = FLOOR
+            s2m_8[bname] = 0.0
+            continue
+        avail_8[bname] = True
+        ps_tot = float(np.sum(p_stereo[mask]))
+        pl = float(np.sum(p_L[mask]))
+        pr = float(np.sum(p_R[mask]))
+        pm = float(np.sum(p_M[mask]))
+        ps = float(np.sum(p_S[mask]))
+        stereo_abs[bname] = round(float(_p_dbfs(ps_tot)), 2)
+        mono_abs[bname] = round(float(_p_dbfs(pm)), 2)
+        left_abs[bname] = float(_p_dbfs(pl))
+        right_abs[bname] = float(_p_dbfs(pr))
+        mid_abs[bname] = round(float(_p_dbfs(pm)), 2)
+        side_abs[bname] = round(float(_p_dbfs(ps)), 2)
+        if pm < 1e-13 and ps < 1e-13:
+            s2m_8[bname] = 0.0
+        else:
+            s2m_8[bname] = round(float(10.0 * np.log10(max(ps, 1e-15) / max(pm, 1e-15))), 2)
+
+    return UnifiedSpectrum(
+        freqs=freqs_hi,
+        p_left=p_L,
+        p_right=p_R,
+        p_stereo=p_stereo,
+        p_mid=p_M,
+        p_side=p_S,
+        p_mono=p_M,
+        cross_lr=cross_LR,
+        n_fft=target_hi,
+        sr=sr,
+        eight_band_stereo_dbfs=stereo_abs,
+        eight_band_stereo_rel_db=_normalize_available_8band_rel(stereo_abs, avail_8),
+        eight_band_mono_dbfs=mono_abs,
+        eight_band_mono_rel_db=_normalize_available_8band_rel(mono_abs, avail_8),
+        eight_band_left_rel_db=_normalize_available_8band_rel(left_abs, avail_8),
+        eight_band_right_rel_db=_normalize_available_8band_rel(right_abs, avail_8),
+        eight_band_mid_dbfs=mid_abs,
+        eight_band_side_dbfs=side_abs,
+        eight_band_s2m_db=s2m_8,
+        eight_band_available=avail_8,
+    )
+
+
+def compute_spectral_intelligence(
+    audio: np.ndarray,
+    sr: int,
+    band_crests: dict[str, float] | None = None,
+    precomputed_unified: UnifiedSpectrum | None = None,
+) -> SpectralIntelligence:
+    """Compute 31-band RTA, L/R & M/S spectra, frequency-dependent correlation, flux, centroid, and resonances."""
+    arr = np.asarray(audio, dtype=np.float64)
+    n_samples = len(arr)
+    L = arr[:, 0]
+    R = arr[:, 1] if arr.shape[1] > 1 else arr[:, 0]
+
+    # 1. Reuse unified Parseval-normalized stereo/L/R/M/S power spectrum
+    uni = precomputed_unified if precomputed_unified is not None else compute_unified_spectrum(arr, sr)
+    target_hi = uni.n_fft
+    freqs_hi = uni.freqs
+    p_L = uni.p_left
+    p_R = uni.p_right
+    p_M = uni.p_mid
+    p_S = uni.p_side
+    cross_LR = uni.cross_lr
+    p_stereo = uni.p_stereo
 
     # 2. ISO 31-Band 1/3-Octave Spectrum (distinguishing unavailable vs low-energy bands)
     nyq_limit = 0.485 * sr
@@ -405,39 +539,12 @@ def compute_spectral_intelligence(
     else:
         smoothed_rel = smoothed_db - float(np.mean(smoothed_db))
 
-    # 4. Separate L/R and M/S 8-Band Spectra
-    left_8_abs: dict[str, float] = {}
-    right_8_abs: dict[str, float] = {}
-    mid_8_abs: dict[str, float] = {}
-    side_8_abs: dict[str, float] = {}
-    s2m_8: dict[str, float] = {}
-
-    for bname, (lo, hi) in BROAD_8_BANDS.items():
-        mask = (freqs_hi >= lo) & (freqs_hi < min(hi, 0.49 * sr))
-        if np.any(mask):
-            pl = float(np.sum(p_L[mask]))
-            pr = float(np.sum(p_R[mask]))
-            pm = float(np.sum(p_M[mask]))
-            ps = float(np.sum(p_S[mask]))
-            left_8_abs[bname] = float(_p_dbfs(pl))
-            right_8_abs[bname] = float(_p_dbfs(pr))
-            mid_8_abs[bname] = round(float(_p_dbfs(pm)), 2)
-            side_8_abs[bname] = round(float(_p_dbfs(ps)), 2)
-            if pm < 1e-13 and ps < 1e-13:
-                s2m_8[bname] = 0.0
-            else:
-                s2m_8[bname] = round(float(10.0 * np.log10(max(ps, 1e-15) / max(pm, 1e-15))), 2)
-        else:
-            left_8_abs[bname] = FLOOR
-            right_8_abs[bname] = FLOOR
-            mid_8_abs[bname] = FLOOR
-            side_8_abs[bname] = FLOOR
-            s2m_8[bname] = 0.0
-
-    l_mean = float(np.mean(list(left_8_abs.values())))
-    r_mean = float(np.mean(list(right_8_abs.values())))
-    left_8_rel = {k: (0.0 if l_mean <= -118.0 else round(v - l_mean, 2)) for k, v in left_8_abs.items()}
-    right_8_rel = {k: (0.0 if r_mean <= -118.0 else round(v - r_mean, 2)) for k, v in right_8_abs.items()}
+    # 4. Separate L/R and M/S 8-Band Spectra (reused from unified spectrum)
+    mid_8_abs = dict(uni.eight_band_mid_dbfs)
+    side_8_abs = dict(uni.eight_band_side_dbfs)
+    s2m_8 = dict(uni.eight_band_s2m_db)
+    left_8_rel = dict(uni.eight_band_left_rel_db)
+    right_8_rel = dict(uni.eight_band_right_rel_db)
 
     # 5. Frequency-Dependent Stereo Correlation & Mono Compatibility (5 Bands)
     band_stereo_list: list[BandStereoMetrics] = []

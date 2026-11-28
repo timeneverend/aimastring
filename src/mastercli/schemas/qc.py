@@ -53,6 +53,7 @@ class OptimizationSummary(StrictModel):
     true_peak_safe: bool = True
     codec_safe: bool = True
     codec_verified: bool = False
+    codec_policy: Literal["advisory", "required"] = "advisory"
     codec_status: Literal["PASS", "WARN", "SKIPPED", "NOT_RUN"] = "NOT_RUN"
     iterations_run: int = 0
     max_iterations: int = 5
@@ -229,6 +230,7 @@ class QcReport(StrictModel):
     final_verification: Optional[FinalVerificationReport] = None
     processing_engines: list[StageEngineInfo] = Field(default_factory=list)
     section_qc: Optional[SectionQcSummary] = None
+    vocal_qc: Optional[dict[str, Any]] = None
     unresolved_issues: list[str] = Field(default_factory=list)
     quality_passport: Optional[MasteringPassport] = None
 

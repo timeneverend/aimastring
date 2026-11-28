@@ -79,6 +79,7 @@ class AnalysisCache:
         ceiling_dbtp: float,
         genre: str,
         ref_sha256: Optional[str],
+        input_mode: str = "stereo_proxy",
     ) -> tuple[Any, ...]:
         return (
             ANALYZER_VERSION,
@@ -87,6 +88,7 @@ class AnalysisCache:
             round(float(ceiling_dbtp), 3),
             str(genre),
             ref_sha256 or "",
+            str(input_mode),
         )
 
     def get(self, key: tuple[Any, ...]) -> Optional[Any]:

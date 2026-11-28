@@ -27,11 +27,14 @@ from mastercli.metering.psychoacoustic import (
     compute_psychoacoustic_analysis,
 )
 from mastercli.metering.sections import detect_musical_sections
+from mastercli.metering.vocal_intelligence import VOCAL_PROCESSING_PROFILES, compute_vocal_intelligence
 from mastercli.metering.spectral import (
+    UnifiedSpectrum,
     compute_band_crest_factors,
     compute_loudness_distribution,
     compute_spectral_intelligence,
     compute_transient_analysis,
+    compute_unified_spectrum,
 )
 from mastercli.schemas.analysis import (
     AnalysisReport,
@@ -102,44 +105,16 @@ def _stereo_metrics(audio: np.ndarray, sr: int) -> StereoMetrics:
     )
 
 
-def _spectrum_and_diagnostics(audio: np.ndarray, sr: int) -> tuple[SpectrumBands, DiagnosticsInfo]:
-    mono = 0.5 * (audio[:, 0] + audio[:, 1])
-    n_fft = 16384
-    step = n_fft // 2
-    window = np.hanning(n_fft)
-    if len(mono) < n_fft:
-        seg = np.pad(mono, (0, n_fft - len(mono)))
-        psd = np.abs(np.fft.rfft(seg * window)) ** 2
-    else:
-        n_poss = (len(mono) - n_fft) // step + 1
-        starts = (
-            np.linspace(0, len(mono) - n_fft, 256, dtype=int)
-            if n_poss > 256
-            else np.arange(0, len(mono) - n_fft + 1, step, dtype=int)
-        )
-        idx_mat = starts[:, None] + np.arange(n_fft, dtype=int)[None, :]
-        segs = mono[idx_mat] * window[None, :]
-        psd = np.mean(np.abs(np.fft.rfft(segs, axis=1)) ** 2, axis=0)
-    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
-    db_spec = 10.0 * np.log10(psd + 1e-18)
-
-    band_defs = {
-        "sub_20_60": (20, 60),
-        "bass_60_150": (60, 150),
-        "low_mid_150_400": (150, 400),
-        "mid_400_1k": (400, 1000),
-        "upper_mid_1k_3k": (1000, 3000),
-        "presence_3k_6k": (3000, 6000),
-        "brilliance_6k_12k": (6000, 12000),
-        "air_12k_20k": (12000, 20000),
-    }
-    raw_bands: dict[str, float] = {}
-    for k, (lo, hi) in band_defs.items():
-        mask = (freqs >= lo) & (freqs < min(hi, sr * 0.49))
-        raw_bands[k] = float(np.mean(db_spec[mask])) if np.any(mask) else -90.0
-
-    mean_db = float(np.mean(list(raw_bands.values())))
-    rel_bands = {k: round(v - mean_db, 2) for k, v in raw_bands.items()}
+def _spectrum_and_diagnostics(
+    audio: np.ndarray,
+    sr: int,
+    *,
+    unified_spec: UnifiedSpectrum | None = None,
+) -> tuple[SpectrumBands, DiagnosticsInfo]:
+    uni = unified_spec if unified_spec is not None else compute_unified_spectrum(audio, sr)
+    freqs = uni.freqs
+    db_spec = 10.0 * np.log10(uni.p_stereo + 1e-18)
+    rel_bands = uni.eight_band_stereo_rel_db
 
     clipped = int(np.sum(np.abs(audio) >= 0.9999))
     dc = round(float(np.mean(audio)), 6)
@@ -147,7 +122,7 @@ def _spectrum_and_diagnostics(audio: np.ndarray, sr: int) -> tuple[SpectrumBands
     hum_hz = None
     for cand in (50, 60):
         idx = int(np.argmin(np.abs(freqs - cand)))
-        neigh = np.concatenate([db_spec[max(0, idx - 4) : idx - 1], db_spec[idx + 2 : idx + 5]])
+        neigh = np.concatenate([db_spec[max(0, idx - 4) : max(0, idx - 1)], db_spec[idx + 2 : idx + 5]])
         if neigh.size > 0 and (db_spec[idx] - float(np.median(neigh))) > 12.0:
             hum_hz = cand
             break
@@ -175,6 +150,7 @@ def analyze_audio(
     genre: str = "general",
     ref_path: str | Path | None = None,
     use_cache: bool = True,
+    input_mode: str = "stereo_proxy",
 ) -> AnalysisReport:
     p = Path(path)
     src_file_sha = compute_file_sha256_fast(p) if use_cache else None
@@ -187,6 +163,7 @@ def analyze_audio(
             ceiling_dbtp=ceiling_dbtp,
             genre=genre,
             ref_sha256=ref_file_sha,
+            input_mode=input_mode,
         )
         cached = GLOBAL_ANALYSIS_CACHE.get(cache_key)
         if isinstance(cached, AnalysisReport):
@@ -208,11 +185,14 @@ def analyze_audio(
     loud_metrics = LoudnessMetrics(**loud_dict)
     loud_dist = compute_loudness_distribution(audio, sr, loud_dict, precomputed_kw_power=kw_power)
     stereo = _stereo_metrics(audio, sr)
-    spectrum_8, diag = _spectrum_and_diagnostics(audio, sr)
+    unified_spec = compute_unified_spectrum(audio, sr)
+    spectrum_8, diag = _spectrum_and_diagnostics(audio, sr, unified_spec=unified_spec)
 
     band_crests = compute_band_crest_factors(audio, sr)
     transients = compute_transient_analysis(audio, sr, band_crests=band_crests)
-    spectral_intel = compute_spectral_intelligence(audio, sr, band_crests=band_crests)
+    spectral_intel = compute_spectral_intelligence(
+        audio, sr, band_crests=band_crests, precomputed_unified=unified_spec
+    )
     sections = detect_musical_sections(
         audio,
         sr,
@@ -343,6 +323,15 @@ def analyze_audio(
         processor_guidance=guidance,
         feasibility=feasibility,
         reference_intelligence=ref_intel,
+        vocal_intelligence=compute_vocal_intelligence(
+            audio,
+            sr,
+            input_mode=input_mode,  # type: ignore[arg-type]
+            unified_spec=unified_spec,
+            spectral=spectral_intel,
+            masking=masking,
+            sections=sections,
+        ),
     )
 
     if use_cache and cache_key is not None:
@@ -545,6 +534,18 @@ def build_ai_prompt(report: AnalysisReport) -> str:
         brief_lines.append(
             f"- Processor Guidance: engage [{', '.join(active_recs)}] | recommended bypass [{', '.join(bypass_recs)}]"
         )
+    if report.vocal_intelligence is not None and not report.vocal_intelligence.is_silent:
+        vi = report.vocal_intelligence
+        v_find = "; ".join(f"{vf.finding_id}(conf={vf.confidence:.2f})" for vf in vi.findings[:4])
+        brief_lines.append(
+            f"- Vocal Intelligence ({vi.input_mode}): center_ratio={vi.center_energy_ratio:.2f}, "
+            f"sib_bursts={vi.sibilance_burst_count} ({vi.sibilance_burst_density_per_sec:.2f}/s), "
+            f"plosives={vi.plosive_burst_count}, phrase_spread={vi.phrase_dynamic_spread_db:.1f} dB"
+            + (f", findings=[{v_find}]" if v_find else "")
+        )
+        brief_lines.append(
+            f"- Conditional Vocal Profiles (select only if evidence matches): {', '.join(VOCAL_PROCESSING_PROFILES.keys())}"
+        )
 
     brief_block = ("MUSICAL INTELLIGENCE BRIEF:\n" + "\n".join(brief_lines) + "\n\n") if brief_lines else ""
 
@@ -556,7 +557,8 @@ def build_ai_prompt(report: AnalysisReport) -> str:
         "a valid `recipe.v1` JSON object (no commentary outside the JSON block).\n\n"
         "Rules:\n"
         "- Strict schema (`extra=\"forbid\"`): use ONLY keys supported by the authoritative schema; the skeleton is a minimal example.\n"
-        "- Allowed module names: pre_stage, eq, bus_comp, saturation, imager, limiter, deesser, clipper, multiband, resonance, transient, upward_comp, exciter, low_end, spectral_balance, dynamic_stereo.\n"
+        "- Allowed module names: pre_stage, eq, bus_comp, saturation, imager, limiter, deesser, clipper, multiband, resonance, transient, upward_comp, exciter, low_end, spectral_balance, dynamic_stereo, vocal_leveler, expander, vocal_presence, plosive_control, breath_control.\n"
+        "- Vocal engineering rules: identify requested vocal character; distinguish stereo_proxy findings from isolated_vocal findings; preserve instrumental balance and natural vocal dynamics; never enable vocal_leveler or breath_control on stereo mixes.\n"
         "- Evidence-based minimal processing: select processors strictly from measured evidence in `mastering_diagnostics`, `masking_intelligence`, `perceptual_dynamics`, and `processor_guidance`; set `bypass: true` for unnecessary stages.\n"
         "- Distinguish corrective processing (DC/subsonic HPF, dynamic resonance/masking relief, mono bass protection) from creative enhancement (gentle bus glue, subtle parallel saturation, M/S air) and explain both in `rationale`.\n"
         "- Preserve intentional musical character, arrangement density, transient punch, and section-to-section dynamic/stereo contrasts; do not automatically carve out frequencies solely because masking overlap is estimated.\n"
@@ -581,7 +583,7 @@ def build_ai_prompt(report: AnalysisReport) -> str:
         f"{brief_block}"
         f"RECIPE.V1 SKELETON (copy this structure and tune values):\n```json\n{skeleton}\n```\n\n"
         f"INPUT ANALYSIS:\n```json\n{payload}\n```\n\n"
-        "OPTIONAL PROCESSORS: deesser, clipper, multiband, resonance, transient, upward_comp, exciter, low_end, spectral_balance, dynamic_stereo. "
+        "OPTIONAL PROCESSORS: deesser, clipper, multiband, resonance, transient, upward_comp, exciter, low_end, spectral_balance, dynamic_stereo, vocal_leveler, expander, vocal_presence, plosive_control, breath_control. "
         "Dynamic EQ uses dynamic_db on minimum-phase bell bands only. "
         "Use only justified effects; do not treat a genre as evidence. Bypass unnecessary stages. "
         "Never force loudness at the expense of dynamics; the final limiter may return a quieter result. "
@@ -752,6 +754,17 @@ def build_pass2_qc_prompt(
         )
         for s_issue in sec_qc.get("flagged_issues") or []:
             summary_lines.append(f"  * [SECTION QC] {s_issue}")
+
+    v_qc = qc_dict.get("vocal_qc") or {}
+    if v_qc:
+        summary_lines.append(
+            f"- Vocal QC ({v_qc.get('input_mode', 'stereo_proxy')}): "
+            f"body_delta={v_qc.get('body_warmth_delta_db')}, "
+            f"intel_delta={v_qc.get('intelligibility_delta_db')}, "
+            f"presence_delta={v_qc.get('presence_delta_db')}, "
+            f"sib_delta={v_qc.get('sibilance_delta_db')}, "
+            f"sib_bursts {v_qc.get('sibilance_burst_count_before')}->{v_qc.get('sibilance_burst_count_after')}"
+        )
 
     dyn = qc_dict.get("dynamics_and_artifacts") or {}
     indicators = dyn.get("indicators") or []

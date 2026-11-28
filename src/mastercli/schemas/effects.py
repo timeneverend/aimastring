@@ -1,15 +1,25 @@
 """Additional optional recipe.v1 effects. Bounds are intentionally conservative."""
-from typing import Literal
+from typing import Literal, Optional
 from pydantic import Field
 from mastercli.schemas.compat import StrictModel
 
 class DeesserParams(StrictModel):
-    freq_hz: float = Field(6500,ge=2000,le=15000)
-    q: float = Field(1.5,ge=.3,le=8)
-    threshold_db: float = Field(-30,ge=-70,le=0)
-    max_cut_db: float = Field(3,ge=0,le=8)
-    attack_ms: float = Field(2,ge=.1,le=100)
-    release_ms: float = Field(60,ge=5,le=1000)
+    freq_hz: float = Field(6500, ge=2000, le=15000)
+    q: float = Field(1.5, ge=0.3, le=8)
+    threshold_db: float = Field(-30, ge=-70, le=0)
+    max_cut_db: float = Field(3, ge=0, le=12)
+    attack_ms: float = Field(2, ge=0.1, le=100)
+    release_ms: float = Field(60, ge=5, le=1000)
+    mode: Literal["legacy", "split_band", "wideband"] = "split_band"
+    detector_mode: Literal["absolute", "relative"] = "relative"
+    detector_type: Literal["peak", "rms"] = "rms"
+    bandwidth_hz: Optional[float] = Field(None, ge=200, le=12000)
+    relative_threshold_db: float = Field(-6.0, ge=-30.0, le=24.0)
+    ratio: float = Field(3.0, ge=1.0, le=20.0)
+    channel: Literal["stereo", "mid"] = "stereo"
+    stereo_link: float = Field(1.0, ge=0.0, le=1.0)
+    adaptive_threshold: bool = True
+    mix: float = Field(1.0, ge=0.0, le=1.0)
 
 class ClipperParams(StrictModel):
     mode: Literal['hard','soft'] = 'soft'
@@ -57,10 +67,14 @@ class UpwardParams(StrictModel):
     release_ms: float = Field(150,ge=10,le=1000)
 
 class ExciterParams(StrictModel):
-    crossover_hz: float = Field(4000,ge=1000,le=12000)
-    drive_db: float = Field(2,ge=0,le=6)
-    mix: float = Field(.1,ge=0,le=.5)
-    oversample: Literal[2,4,8] = 4
+    crossover_hz: float = Field(4000, ge=1000, le=12000)
+    drive_db: float = Field(2, ge=0, le=6)
+    mix: float = Field(0.1, ge=0, le=0.5)
+    oversample: Literal[2, 4, 8] = 4
+    mode: Literal["odd", "even", "mixed"] = "mixed"
+    preserve_fundamental: bool = True
+    output_lpf_hz: float = Field(0.0, ge=0.0, le=20000.0)
+    sibilance_guard: bool = False
 
 class DeesserModule(StrictModel):
     module: Literal['deesser'] = 'deesser'

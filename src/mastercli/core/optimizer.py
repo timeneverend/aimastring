@@ -39,6 +39,7 @@ from mastercli.metering.psychoacoustic import (
     compute_psychoacoustic_analysis,
 )
 from mastercli.metering.sections import detect_musical_sections, evaluate_section_qc
+from mastercli.metering.vocal_intelligence import compare_vocal_before_after
 from mastercli.metering.spectral import (
     compute_band_crest_factors,
     compute_loudness_distribution,
@@ -725,6 +726,7 @@ def run_closed_loop_mastering(
                 cur_loud = after
                 local_stats.append(
                     {
+                        "stage_index": idx_s,
                         "module": mod.module,
                         "engine": proc.engine_label,
                         "params": dump_model(mod.params),
@@ -958,6 +960,9 @@ def run_closed_loop_mastering(
                                 f"Post-codec True Peak {worst_codec_tp:+.2f} dBTP exceeded {codec_res.threshold_dbtp:+.1f} dBTP."
                             )
 
+            codec_policy_mode = str(getattr(variant_recipe, "codec_policy", "advisory"))
+            codec_required = codec_policy_mode == "required"
+
             tp_safe = bool(
                 export_ver.all_finite
                 and actual_tp <= req_ceil + 0.02
@@ -965,7 +970,15 @@ def run_closed_loop_mastering(
             )
             unexpected_clip = bool(eff_ceil <= -0.1 and exp_diag.hard_clipped_samples > 0)
             gr_within_policy = bool(lim_max_gr <= max_gr_budget + 0.35)
-            valid = bool(tp_safe and not unexpected_clip and gr_within_policy)
+            codec_policy_ok = True
+            if codec_required and codec_res is not None:
+                if codec_res.status == "WARN":
+                    codec_policy_ok = False
+                    notes.append("Candidate rejected: mandatory codec compliance failed (post-codec peak overshoot).")
+                elif codec_res.status == "SKIPPED":
+                    codec_policy_ok = False
+                    notes.append("Candidate rejected: mandatory codec verification was SKIPPED.")
+            valid = bool(tp_safe and not unexpected_clip and gr_within_policy and codec_policy_ok)
 
             tp_excess = max(0.0, actual_tp - eff_ceil) + max(0.0, actual_tp - req_ceil)
             dyn_excess = max(0.0, lim_max_gr - max_gr_budget) + max(0.0, -4.5 - crest_delta_pre)
@@ -1539,9 +1552,21 @@ def run_closed_loop_mastering(
 
     loudness_target_reached = bool(not is_silent and abs(best_lufs_delta) <= LOUDNESS_TOLERANCE_LU)
 
-    codec_status_str: str = best.codec_check.status if best.codec_check is not None else "NOT_RUN"
+    codec_policy_mode = str(getattr(selected_recipe, "codec_policy", "advisory"))
+    # Independently verify the selected final delivery file when codec simulation is enabled
+    final_codec_check = best.codec_check
+    if run_codec_sim:
+        try:
+            final_codec_check = codec_sim.run_codec_simulation(out_path)
+        except Exception:
+            pass
+
+    codec_status_str: str = final_codec_check.status if final_codec_check is not None else "NOT_RUN"
     codec_verified = bool(codec_status_str == "PASS")
-    codec_safe = bool(codec_status_str == "PASS") if codec_status_str in ("PASS", "WARN") else True
+    if codec_policy_mode == "required":
+        codec_safe = bool(codec_status_str == "PASS")
+    else:
+        codec_safe = bool(codec_status_str == "PASS") if codec_status_str in ("PASS", "WARN") else True
 
     tp_safe_final = bool(
         reverified_finite
@@ -1555,6 +1580,7 @@ def run_closed_loop_mastering(
         and tp_safe_final
         and loudness_target_reached
         and codec_status_str != "WARN"
+        and (codec_status_str == "PASS" if codec_policy_mode == "required" else True)
     )
     if not stop_reason:
         stop_reason = (
@@ -1571,11 +1597,16 @@ def run_closed_loop_mastering(
     if not is_silent and abs(best_lufs_delta) > 1.2:
         status = "FAIL" if status == "FAIL" else "WARN"
         qc_warnings.append(f"Integrated LUFS {best_lufs} missed target {target_lufs} by {best_lufs_delta:+.2f} LU.")
-    if best.codec_check is not None and best.codec_check.status == "WARN":
-        status = "FAIL" if status == "FAIL" else "WARN"
+    if final_codec_check is not None and final_codec_check.status == "WARN":
+        status = "FAIL" if codec_policy_mode == "required" or status == "FAIL" else "WARN"
         qc_warnings.append(
-            f"AAC/MP3 Codec Check WARN (AAC 256k: {best.codec_check.aac_256k_dbtp} dBTP, "
-            f"MP3 320k: {best.codec_check.mp3_320k_dbtp} dBTP)."
+            f"AAC/MP3 Codec Check WARN (AAC 256k: {final_codec_check.aac_256k_dbtp} dBTP, "
+            f"MP3 320k: {final_codec_check.mp3_320k_dbtp} dBTP)."
+        )
+    elif codec_policy_mode == "required" and codec_status_str in ("SKIPPED", "NOT_RUN"):
+        status = "FAIL"
+        qc_warnings.append(
+            f"Mandatory codec verification did not pass (status={codec_status_str}); cannot certify codec compliance."
         )
     for issue in unresolved_issues:
         if issue not in qc_warnings:
@@ -1603,7 +1634,7 @@ def run_closed_loop_mastering(
         target_lufs=target_lufs,
         loudness_target_reached=loudness_target_reached,
         transparent_limit_reached=transparent_limit_reached,
-        codec_check=best.codec_check,
+        codec_check=final_codec_check,
     )
 
     before_after = BeforeAfterComparison(
@@ -1645,6 +1676,7 @@ def run_closed_loop_mastering(
         true_peak_safe=tp_safe_final,
         codec_safe=codec_safe,
         codec_verified=codec_verified,
+        codec_policy=codec_policy_mode,
         codec_status=codec_status_str,  # type: ignore[arg-type]
         iterations_run=len(iteration_history),
         max_iterations=effective_max_iters,
@@ -1758,6 +1790,10 @@ def run_closed_loop_mastering(
         precomputed_master_pd=mst_pdyn,
     )
 
+    rec_input_mode = str(getattr(selected_recipe, "input_mode", "stereo_mix"))
+    vi_mode = "isolated_vocal" if rec_input_mode == "isolated_vocal" else ("supplied_vocal_stem" if rec_input_mode == "supplied_vocal_stem" else "stereo_proxy")
+    vocal_qc = compare_vocal_before_after(orig_audio, sr, reverified_loaded.data, mst_sr, input_mode=vi_mode)  # type: ignore[arg-type]
+
     passport = MasteringPassport(
         source_fingerprint=dump_model(fingerprint),
         output_fingerprint={
@@ -1798,9 +1834,10 @@ def run_closed_loop_mastering(
             "experimental_listening_fatigue": dump_model(mst_fatigue),
             "source_loudness_invariant_punch_db": source_pdyn.loudness_invariant_punch_db,
             "master_loudness_invariant_punch_db": mst_pdyn.loudness_invariant_punch_db,
+            "vocal_qc": vocal_qc,
         },
         section_comparisons=dump_model(section_qc),
-        codec_verification=dump_model(best.codec_check) if best.codec_check is not None else {"status": "NOT_RUN"},
+        codec_verification=dump_model(final_codec_check) if final_codec_check is not None else {"status": "NOT_RUN"},
         delivery_format={
             "format": out_path.suffix.lstrip(".").lower() or selected_recipe.export.format,
             "sample_rate_hz": reverified_loaded.sample_rate,
@@ -1831,7 +1868,7 @@ def run_closed_loop_mastering(
             "apple_music_-16": round(-16.0 - best_lufs, 2),
             "youtube_-14": round(-14.0 - best_lufs, 2),
         },
-        codec_check=best.codec_check,
+        codec_check=final_codec_check,
         warnings=qc_warnings,
         output_file=str(out_path.resolve()),
         stage_measurements=stage_stats,
@@ -1846,6 +1883,7 @@ def run_closed_loop_mastering(
         final_verification=final_ver,
         processing_engines=processing_engines,
         section_qc=section_qc,
+        vocal_qc=vocal_qc,
         unresolved_issues=unresolved_issues,
         quality_passport=passport,
     )
